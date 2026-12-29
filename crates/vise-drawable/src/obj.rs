@@ -1,10 +1,24 @@
-//! Wavefront OBJ in Z-up metres. Normals and the AABB are computed here.
+//! Wavefront OBJ in Z-up metres. Missing normals are generated per face.
 
 use vise_studio_api::{MeshBuffers, StudioError, StudioResult};
 
 /// Load a mesh from OBJ text. Positions stay Z-up. Faces with more than three
-/// corners become a triangle fan. Vertex normals are rebuilt from the faces.
+/// corners become a triangle fan. Explicit corner normals take precedence.
 pub fn parse_obj_to_mesh(obj_text: &str, name: &str) -> StudioResult<MeshBuffers> {
+    with_submeshes(obj_text, name).map(|(mesh, _)| mesh)
+}
+
+pub mod parse_obj_to_mesh {
+    pub use super::with_submeshes;
+}
+
+pub fn with_submeshes(
+    obj_text: &str,
+    name: &str,
+) -> StudioResult<(MeshBuffers, Vec<vise_studio_api::Submesh>)> {
+    let mut normals_src = Vec::new();
+    let mut supplied = Vec::new();
+    let mut groups: Vec<vise_studio_api::Submesh> = Vec::new();
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut uvs_src: Vec<[f32; 2]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
@@ -32,8 +46,13 @@ pub fn parse_obj_to_mesh(obj_text: &str, name: &str) -> StudioResult<MeshBuffers
                 let v = num(parts.next(), line_no, "v")?;
                 uvs_src.push([u, v]);
             }
+            "vn" => normals_src.push([
+                num(parts.next(), line_no, "nx")?,
+                num(parts.next(), line_no, "ny")?,
+                num(parts.next(), line_no, "nz")?,
+            ]),
             "usemtl" => {
-                material = parts.next().unwrap_or("").to_string();
+                material = parts.collect::<Vec<_>>().join(" ");
             }
             "f" => {
                 saw_face = true;
@@ -46,6 +65,12 @@ pub fn parse_obj_to_mesh(obj_text: &str, name: &str) -> StudioResult<MeshBuffers
                 }
                 let mut face_idx = Vec::with_capacity(corners.len());
                 for corner in corners {
+                    let vn = corner.split('/').nth(2).unwrap_or("");
+                    supplied.push(if vn.is_empty() {
+                        None
+                    } else {
+                        Some(normals_src[resolve_index(vn, normals_src.len(), line_no, "normal")?])
+                    });
                     face_idx.push(push_corner(
                         corner,
                         line_no,
@@ -55,6 +80,15 @@ pub fn parse_obj_to_mesh(obj_text: &str, name: &str) -> StudioResult<MeshBuffers
                         &mut out_uv,
                     )?);
                 }
+                if groups.last().is_none_or(|g| g.material != material) {
+                    groups.push(vise_studio_api::Submesh {
+                        index_start: indices.len() as u32,
+                        index_count: 0,
+                        name: name.into(),
+                        material: material.clone(),
+                    });
+                }
+                groups.last_mut().unwrap().index_count += 3 * (face_idx.len() as u32 - 2);
                 for i in 1..face_idx.len() - 1 {
                     indices.push(face_idx[0]);
                     indices.push(face_idx[i]);
@@ -70,24 +104,36 @@ pub fn parse_obj_to_mesh(obj_text: &str, name: &str) -> StudioResult<MeshBuffers
             "OBJ needs positions and at least one face",
         ));
     }
-    if out_uv.len() != out_pos.len() {
+    if uvs_src.is_empty() {
         out_uv.clear();
     }
-    let normals = face_normals(&out_pos, &indices);
+    let normals = if supplied.iter().all(Option::is_some) {
+        supplied.into_iter().flatten().collect()
+    } else {
+        face_normals(&out_pos, &indices)
+            .into_iter()
+            .zip(supplied)
+            .map(|(face, explicit)| explicit.unwrap_or(face))
+            .collect()
+    };
+    let material = groups[0].material.clone();
     let (aabb_min, aabb_max) = aabb_of(&out_pos);
-    Ok(MeshBuffers {
-        name: name.to_string(),
-        material,
-        lod: 0,
-        positions: out_pos,
-        normals,
-        uvs: out_uv,
-        indices,
-        joints: Vec::new(),
-        weights: Vec::new(),
-        aabb_min,
-        aabb_max,
-    })
+    Ok((
+        MeshBuffers {
+            name: name.to_string(),
+            material,
+            lod: 0,
+            positions: out_pos,
+            normals,
+            uvs: out_uv,
+            indices,
+            joints: Vec::new(),
+            weights: Vec::new(),
+            aabb_min,
+            aabb_max,
+        },
+        groups,
+    ))
 }
 
 /// Write a mesh as Z-up OBJ. One `v`/`vn`/`vt` per vertex, triangles only.
@@ -104,7 +150,12 @@ pub fn mesh_to_obj(mesh: &MeshBuffers) -> String {
         out.push('\n');
     }
     for p in &mesh.positions {
-        out.push_str(&format!("v {} {} {}\n", fmt_f(p[0]), fmt_f(p[1]), fmt_f(p[2])));
+        out.push_str(&format!(
+            "v {} {} {}\n",
+            fmt_f(p[0]),
+            fmt_f(p[1]),
+            fmt_f(p[2])
+        ));
     }
     let normals = if mesh.normals.len() == mesh.positions.len() {
         mesh.normals.clone()
@@ -112,7 +163,12 @@ pub fn mesh_to_obj(mesh: &MeshBuffers) -> String {
         face_normals(&mesh.positions, &mesh.indices)
     };
     for n in &normals {
-        out.push_str(&format!("vn {} {} {}\n", fmt_f(n[0]), fmt_f(n[1]), fmt_f(n[2])));
+        out.push_str(&format!(
+            "vn {} {} {}\n",
+            fmt_f(n[0]),
+            fmt_f(n[1]),
+            fmt_f(n[2])
+        ));
     }
     let has_uv = mesh.uvs.len() == mesh.positions.len();
     if has_uv {
@@ -286,7 +342,12 @@ fn push_corner(
     out_uv: &mut Vec<[f32; 2]>,
 ) -> StudioResult<u32> {
     let mut bits = corner.split('/');
-    let vi = resolve_index(bits.next().unwrap_or(""), positions.len(), line_no, "position")?;
+    let vi = resolve_index(
+        bits.next().unwrap_or(""),
+        positions.len(),
+        line_no,
+        "position",
+    )?;
     let vt = bits.next().unwrap_or("");
     let pos = positions[vi];
     let uv = if vt.is_empty() {
@@ -297,11 +358,7 @@ fn push_corner(
     };
     let slot = out_pos.len() as u32;
     out_pos.push(pos);
-    if let Some(uv) = uv {
-        if out_uv.len() == out_pos.len() - 1 {
-            out_uv.push(uv);
-        }
-    }
+    out_uv.push(uv.unwrap_or_default());
     Ok(slot)
 }
 
@@ -357,7 +414,10 @@ pub(crate) fn face_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32;
         if a >= positions.len() || b >= positions.len() || c >= positions.len() {
             continue;
         }
-        let n = cross(sub(positions[b], positions[a]), sub(positions[c], positions[a]));
+        let n = cross(
+            sub(positions[b], positions[a]),
+            sub(positions[c], positions[a]),
+        );
         acc[a] = add(acc[a], n);
         acc[b] = add(acc[b], n);
         acc[c] = add(acc[c], n);
@@ -435,6 +495,21 @@ fn fmt_f(v: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_corner_data_and_groups() {
+        let src="v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0.5 1\nvn 1 0 0\nusemtl red\nf 1//-1 2/1 3\nusemtl blue\nf 1 2 3";
+        let (mesh, groups) = with_submeshes(src, "part").unwrap();
+        assert_eq!(mesh.normals[0], [1., 0., 0.]);
+        assert_eq!(mesh.normals[1], [0., 0., 1.]);
+        assert_eq!(mesh.uvs.len(), 6);
+        assert_eq!(mesh.uvs[..2], [[0., 0.], [0.5, 1.]]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].material, "red");
+        assert_eq!(groups[1].material, "blue");
+        assert_eq!((groups[1].index_start, groups[1].index_count), (3, 3));
+        mesh.to_vmesh1_bytes_with_submeshes(&groups).unwrap();
+    }
 
     #[test]
     fn obj_round_trip_normals_and_aabb() {

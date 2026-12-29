@@ -27,10 +27,14 @@ LOD_HINTS = ("high", "med", "low", "vlow", "auto")
 
 try:
     import bpy
+    from bpy.app.handlers import persistent
     from bpy.props import BoolProperty, EnumProperty, StringProperty
     from bpy.types import Operator, Panel, PropertyGroup
 except ImportError:  # unit tests and py_compile hosts without Blender
     bpy = None
+
+    def persistent(handler):
+        return handler
     BoolProperty = EnumProperty = StringProperty = None
     Operator = Panel = PropertyGroup = object
 
@@ -280,7 +284,8 @@ def _export_glb(context, filepath: str, asset_id: str, lod_hint: str) -> dict:
         export_materials="EXPORT",
         export_texcoords=True,
         export_skins=True,
-        export_def_bones=True,
+        export_extras=True,
+        export_def_bones=False,
         export_animations=False,
     )
 
@@ -306,6 +311,7 @@ def _export_glb(context, filepath: str, asset_id: str, lod_hint: str) -> dict:
     return {"sidecar": side_path, "payload": payload, "warnings": warnings}
 
 
+@persistent
 def _on_save_post(_dummy):
     """Ctrl+S hook. Silent when auto-sync is off or no bridge path is set."""
     if bpy is None:

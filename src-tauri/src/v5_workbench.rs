@@ -13,7 +13,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use vise_studio_api::MeshBuffers;
+use vise_studio_api::{MeshBuffers, Submesh};
+use vise_vicerpf::modeledit;
 use vise_vicerpf::roxmltree::{Document, Node};
 
 #[derive(Default)]
@@ -1362,14 +1363,13 @@ fn quat_rotate(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
 }
 
 // Preview and staging deliberately share this one transform implementation.
-fn load_mesh(path: &Path) -> Result<MeshBuffers, String> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn load_mesh(path: &Path, bytes: &[u8]) -> Result<(MeshBuffers, Vec<Submesh>), String> {
     if path
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("obj"))
     {
-        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-        vise_drawable::parse_obj_to_mesh(
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        vise_drawable::parse_obj_to_mesh::with_submeshes(
             text,
             path.file_stem()
                 .and_then(|s| s.to_str())
@@ -1380,7 +1380,7 @@ fn load_mesh(path: &Path) -> Result<MeshBuffers, String> {
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("glb"))
     {
-        vise_gltf::import_glb(&bytes).map_err(|e| e.to_string())
+        vise_gltf::import_glb::with_submeshes(bytes).map_err(|e| e.to_string())
     } else {
         Err("Replacement must be a local .glb or .obj file".into())
     }
@@ -1499,7 +1499,8 @@ pub async fn studio_preview_glb_vmesh1(
     rotation_deg: [f32; 3],
     state: tauri::State<'_, StudioState>,
 ) -> Result<tauri::ipc::Response, String> {
-    let mut mesh = load_mesh(Path::new(&glb_path))?;
+    let bytes = fs::read(&glb_path).map_err(|e| e.to_string())?;
+    let (mut mesh, groups) = load_mesh(Path::new(&glb_path), &bytes)?;
     let bounds = if auto_fit {
         Some(donor_bounds(
             &state,
@@ -1513,7 +1514,8 @@ pub async fn studio_preview_glb_vmesh1(
     };
     align_mesh(&mut mesh, bounds, auto_fit, scale, offset, rotation_deg)?;
     Ok(tauri::ipc::Response::new(
-        mesh.to_vmesh1_bytes().map_err(|e| e.to_string())?,
+        mesh.to_vmesh1_bytes_with_submeshes(&groups)
+            .map_err(|e| e.to_string())?,
     ))
 }
 struct TemporaryGlb(PathBuf);
@@ -1545,6 +1547,68 @@ fn temporary_glb(bytes: &[u8]) -> Result<TemporaryGlb, String> {
     written.map_err(|e| e.to_string())?;
     Ok(temp)
 }
+
+#[derive(Clone, Copy)]
+struct Alignment {
+    bounds: Option<([f32; 3], [f32; 3])>,
+    scale: [f32; 3],
+    offset: [f32; 3],
+    rotation: [f32; 3],
+}
+
+fn replacement_glb(
+    path: &Path,
+    bytes: Vec<u8>,
+    alignment: Alignment,
+    donor: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let Alignment {
+        bounds,
+        scale,
+        offset,
+        rotation,
+    } = alignment;
+    let round_trip = path
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("glb"))
+        && vise_gltf::import_glb::is_donor(&bytes).map_err(|e| e.to_string())?;
+    if round_trip
+        && bounds.is_none()
+        && scale == [1.; 3]
+        && offset == [0.; 3]
+        && rotation == [0.; 3]
+    {
+        return Ok(bytes);
+    }
+    let (mut mesh, _) = load_mesh(path, &bytes)?;
+    align_mesh(&mut mesh, bounds, bounds.is_some(), scale, offset, rotation)?;
+    if round_trip {
+        return vise_gltf::import_glb::aligned_binary(&bytes, &mesh).map_err(|e| e.to_string());
+    }
+    // Only external inputs are triangulated for fit. Use the preview's
+    // coordinate system and winding, including reflected user scales.
+    if path
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("obj"))
+    {
+        for uv in &mut mesh.uvs {
+            uv[1] = 1. - uv[1];
+        }
+    }
+    let external = vise_gltf::export_glb(&mesh).map_err(|e| e.to_string())?;
+    let triangles = modeledit::model_triangles(&external)
+        .map_err(|e| format!("Cannot read replacement triangles: {e:#}"))?;
+    modeledit::fit(&donor()?, &triangles)
+        .map(|(glb, _, _)| glb)
+        .map_err(|e| {
+            format!(
+                "Cannot fit external mesh: {e:#}. Choose an unskinned prop with enough independent \
+                 triangles in one primitive, or simplify the input. For rigged models edit the \
+                 original Studio donor GLB and keep all geometry, materials, bones and triangle counts."
+            )
+        })
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn studio_stage_model_replace_aligned(
@@ -1557,16 +1621,28 @@ pub async fn studio_stage_model_replace_aligned(
     rotation_deg: [f32; 3],
     state: tauri::State<'_, StudioState>,
 ) -> Result<v3::StagedChangeDto, String> {
-    let mut mesh = load_mesh(Path::new(&glb_path))?;
+    let session = v3::session(&state, &game(&state)?)?;
     let bounds = if auto_fit {
         Some(donor_bounds(&state, &archive_chain, entry_index)?)
     } else {
         None
     };
-    align_mesh(&mut mesh, bounds, auto_fit, scale, offset, rotation_deg)?;
-    let glb = vise_gltf::export_glb(&mesh).map_err(|e| e.to_string())?;
+    let bytes = fs::read(&glb_path).map_err(|e| e.to_string())?;
+    let glb = replacement_glb(
+        Path::new(&glb_path),
+        bytes,
+        Alignment {
+            bounds,
+            scale,
+            offset,
+            rotation: rotation_deg,
+        },
+        || {
+            let (_, entry, data, _, name) = v3::read_entry(&session, &archive_chain, entry_index)?;
+            v3::glb_bytes(&name, &v3::decode_drawables(&data, entry.virt)?)
+        },
+    )?;
     let temp = temporary_glb(&glb)?;
-    let session = v3::session(&state, &game(&state)?)?;
     let mut staged = v3::stage_model(
         &session,
         &archive_chain,
@@ -2430,6 +2506,128 @@ mod tests {
         assert_eq!(list_named(&state, "peds", None, 0, 1).unwrap().total, 2530);
         assert!(list_named(&state, "unknown", None, 0, 1).is_err());
     }
+    fn identity_alignment() -> Alignment {
+        Alignment {
+            bounds: None,
+            scale: [1.; 3],
+            offset: [0.; 3],
+            rotation: [0.; 3],
+        }
+    }
+
+    #[test]
+    fn donor_binary_preserves_structure() {
+        let mut m = cube();
+        m.material = "drawable0_shader1".into();
+        m.normals[3] = [1., 0., 0.];
+        m.joints = vec![[0, 1, 2, 3]; m.positions.len()];
+        m.weights = vec![[1., 0., 0., 0.]; m.positions.len()];
+        let bytes = vise_gltf::export_glb(&m).unwrap();
+        let run = |a| {
+            replacement_glb(Path::new("edited.glb"), bytes.clone(), a, || {
+                panic!("unexpected fit")
+            })
+            .unwrap()
+        };
+        assert_eq!(run(identity_alignment()), bytes);
+        let aligned = run(Alignment {
+            offset: [3., 4., 5.],
+            scale: [2., 1., 1.],
+            rotation: [0., 0., 90.],
+            ..identity_alignment()
+        });
+        let at = 28 + u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        assert_eq!(&aligned[..at], &bytes[..at]);
+        let back = vise_gltf::import_glb(&aligned).unwrap();
+        assert_eq!(back.joints, m.joints);
+        assert_eq!(back.weights, m.weights);
+        close(back.positions[1], [3., 8., 5.]);
+        close(back.normals[0], [0., 0., 1.]);
+        close(back.normals[3], rotate(m.normals[3], [0., 0., 90.]));
+        let fitted = run(Alignment {
+            bounds: Some(([-2., -4., 1.], [2., 4., 5.])),
+            ..identity_alignment()
+        });
+        let fitted = vise_gltf::import_glb(&fitted).unwrap();
+        close(fitted.aabb_min, [-2., -4., 1.]);
+        close(fitted.aabb_max, [2., 4., 5.]);
+    }
+
+    #[test]
+    fn external_inputs_fit_the_donor() {
+        let donor = vise_gltf::export_glb(&cube()).unwrap();
+        let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3";
+        let external = vise_gltf::export_glb(
+            &vise_drawable::parse_obj_to_mesh(std::str::from_utf8(obj).unwrap(), "external")
+                .unwrap(),
+        )
+        .unwrap();
+        for (name, input) in [("mesh.obj", obj.to_vec()), ("mesh.glb", external)] {
+            let fitted = replacement_glb(
+                Path::new(name),
+                input,
+                Alignment {
+                    offset: [1., 2., 3.],
+                    ..identity_alignment()
+                },
+                || Ok(donor.clone()),
+            )
+            .unwrap();
+            let back = vise_gltf::import_glb(&fitted).unwrap();
+            assert_eq!(back.indices, cube().indices);
+            close(back.positions[0], [1., 2., 3.]);
+            close(back.positions[1], [2., 2., 3.]);
+        }
+        let err = replacement_glb(
+            Path::new("large.obj"),
+            [obj.as_slice(), b"\nf 1 2 3\nf 1 2 3"].concat(),
+            identity_alignment(),
+            || Ok(donor),
+        )
+        .unwrap_err();
+        assert!(err.contains("simplify"));
+    }
+
+    #[test]
+    fn installed_donor_round_trip() {
+        let path = Path::new(r"F:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK");
+        if !path.is_dir() {
+            return;
+        }
+        let state = StudioState::new();
+        v3::set_game_dir(&state, path).unwrap();
+        let session = v3::session(&state, &game(&state).unwrap()).unwrap();
+        let page = list_vehicles(&state, None, None, 0, 500).unwrap();
+        let entity = page
+            .items
+            .iter()
+            .map(|v| &v.entity)
+            .find(|e| e.found_in_game)
+            .unwrap();
+        let (_, entry, data, _, name) =
+            v3::read_entry(&session, &entity.archive_chain, entity.entry_index.unwrap()).unwrap();
+        let ds = v3::decode_drawables(&data, entry.virt).unwrap();
+        let glb = v3::glb_bytes(&name, &ds).unwrap();
+        for x in [0., 0.01] {
+            let edited = replacement_glb(
+                Path::new("vehicle.glb"),
+                glb.clone(),
+                Alignment {
+                    offset: [x, 0., 0.],
+                    ..identity_alignment()
+                },
+                || panic!("unexpected fit"),
+            )
+            .unwrap();
+            let patched = modeledit::apply(&data, entry.virt as usize, &edited).unwrap();
+            if x == 0. {
+                assert_eq!(patched, data)
+            } else {
+                assert_ne!(patched, data)
+            }
+        }
+    }
+
     fn cube() -> MeshBuffers {
         vise_drawable::parse_obj_to_mesh(
             "v 0 0 0\nv 2 0 0\nv 0 4 0\nv 0 0 2\nv 2 4 2\nf 1 2 3\nf 2 4 5\n",
