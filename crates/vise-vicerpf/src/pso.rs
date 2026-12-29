@@ -2060,18 +2060,36 @@ fn lengthen(mut d: Vec<u8>, virt: usize, mut long: Vec<(usize, usize, u8, String
     Ok(d)
 }
 
+// Schema names retain case, while older dictionaries use the folded name hash.
+fn schema_hash(name: &str) -> u32 {
+    let mut hash = 0u32;
+    for byte in name.bytes() {
+        hash = hash.wrapping_add(u32::from(byte));
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash.wrapping_add(hash << 15)
+}
+
+fn same_name(given: &str, own: &str) -> bool {
+    given.eq_ignore_ascii_case(own) || own.strip_prefix("_0x")
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .is_some_and(|hash| joaat(given) == hash || schema_hash(given) == hash)
+}
+
 /// That `given` (an element of `x`, as a modder edited it) has the names, array sizes, types and
 /// elements of `own` (the entry's XML without names): a value is taken by its place, so a tag that is
 /// not the member's, or a changed count or type, would be taken silently.
 fn same_shape(x: &roxmltree::Document, given: roxmltree::Node, own: roxmltree::Node) -> Result<()> {
     // a tag or type as the entry's XML has it: `_0x` and the hash, or a name whose joaat is that hash
-    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || b.strip_prefix("_0x").and_then(|h| u32::from_str_radix(h, 16).ok()).is_some_and(|h| joaat(a) == h);
     let (g, o) = (given.tag_name().name(), own.tag_name().name());
     let at = || format!("<{g}> (line {})", x.text_pos_at(given.range().start).row);
     const ONLY: &str = "only values can change, not names, array sizes or types, but for items added to an array or a map (mark a new pair of a hash map new=\"1\"); convert the entry again to see it as it is";
-    ensure!(same(g, o), "{}: the entry has <{o}> here; {ONLY}", at());
+    ensure!(same_name(g, o), "{}: the entry has <{o}> here; {ONLY}", at());
     match (given.attribute("type"), own.attribute("type")) {
-        (Some(a), Some(b)) if same(a, b) => {}
+        (Some(a), Some(b)) if same_name(a, b) => {}
         (None, None) => {}
         (a, b) => bail!("{}: type {}, the entry's is {}; {ONLY}", at(), a.unwrap_or("none"), b.unwrap_or("none")),
     }
@@ -2111,8 +2129,7 @@ fn same_key(given: roxmltree::Node, own: roxmltree::Node) -> bool {
 
 /// Whether an element of the XML and one of the entry's own have the same name and type.
 fn alike(given: roxmltree::Node, own: roxmltree::Node) -> bool {
-    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || b.strip_prefix("_0x").and_then(|h| u32::from_str_radix(h, 16).ok()).is_some_and(|h| joaat(a) == h);
-    same(given.tag_name().name(), own.tag_name().name()) && match (given.attribute("type"), own.attribute("type")) { (Some(a), Some(b)) => same(a, b), (a, b) => a == b }
+    same_name(given.tag_name().name(), own.tag_name().name()) && match (given.attribute("type"), own.attribute("type")) { (Some(a), Some(b)) => same_name(a, b), (a, b) => a == b }
 }
 
 /// Rewrites the CHKS section: { u32 BE file length, u32 BE checksum, 0x7A707070 }, the checksum being
@@ -2138,3 +2155,41 @@ pub(crate) fn checksum(d: &mut [u8]) {
     d[i + 12..i + 16].copy_from_slice(&h.to_be_bytes());
 }
 
+
+#[test]
+fn mixed_case_edit_matches_named_and_hashed_schema() {
+    assert!(same_name("CMapData", "_0xD3593FA6"));
+    let edited = roxmltree::Document::parse("<CEntityDef type='CEntityDef'><archetypeName>new</archetypeName></CEntityDef>").unwrap();
+    for original in [
+        "<CEntityDef type='CEntityDef'><archetypeName>old</archetypeName></CEntityDef>".to_string(),
+        format!("<_0x{0:08X} type='_0x{0:08X}'><_0x{1:08X}>old</_0x{1:08X}></_0x{0:08X}>", joaat("centitydef"), joaat("archetypename")),
+    ] {
+        let own = roxmltree::Document::parse(&original).unwrap();
+        same_shape(&edited, edited.root_element(), own.root_element()).unwrap();
+        assert!(like(edited.root_element(), own.root_element()));
+    }
+}
+
+#[test]
+fn apply_mixed_case_psin_field() {
+    // One four-byte integer in a single LSCH structure.
+    let mut data = vec![0u8; 104];
+    data[..4].copy_from_slice(b"PSIN");
+    data[4..8].copy_from_slice(&48u32.to_be_bytes());
+    let root = schema_hash("CEntityDef").to_le_bytes();
+    data[8..12].copy_from_slice(&root);
+    data[12..16].copy_from_slice(&4u32.to_le_bytes());
+    data[16..24].fill(0xaa);
+    data[32..36].copy_from_slice(&7u32.to_le_bytes());
+    data[48..52].copy_from_slice(b"LSCH");
+    data[52..56].copy_from_slice(&56u32.to_be_bytes());
+    data[56..60].copy_from_slice(&root);
+    data[72..80].fill(0xaa);
+    data[80..84].copy_from_slice(&4u32.to_le_bytes());
+    data[86..88].copy_from_slice(&1u16.to_le_bytes());
+    data[88..92].copy_from_slice(&schema_hash("archetypeName").to_le_bytes());
+    data[96] = 21;
+    let edited = apply(&data, 0, "<CEntityDef type='CEntityDef'><archetypeName>8</archetypeName></CEntityDef>").unwrap();
+    data[32] = 8;
+    assert_eq!(edited, data);
+}

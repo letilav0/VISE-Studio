@@ -43,13 +43,14 @@ export function fieldsEditor(fields, onChange = () => {}) {
       f.kind === "bool" ? "checkbox" : f.kind === "string" ? "text" : "number";
     if (["float", "int"].includes(f.kind)) {
       input.required = true;
-      input.step = f.kind === "int" ? "1" : "any";
     }
     if (f.kind === "bool") input.checked = !!f.value;
     else input.value = f.value ?? "";
-    for (const key of ["min", "max", "step"])
-      if (f[key] != null) input[key] = f[key];
-    if (f.kind === "int") input.step = "1";
+    if (input.type === "number") {
+      if (f.min != null) input.min = Math.min(f.min, f.value);
+      if (f.max != null) input.max = Math.max(f.max, f.value);
+      input.step = f.kind === "int" ? "1" : "any";
+    }
     const initial = f.kind === "bool" ? !!f.value : (f.value ?? "");
     const markDirty = () => {
       const current = f.kind === "bool" ? input.checked : input.value;
@@ -59,8 +60,8 @@ export function fieldsEditor(fields, onChange = () => {}) {
     if (["float", "int"].includes(f.kind) && f.min != null && f.max != null) {
       slider = el("input");
       slider.type = "range";
-      slider.min = f.min;
-      slider.max = f.max;
+      slider.min = Math.min(f.min, f.value);
+      slider.max = Math.max(f.max, f.value);
       slider.step = f.step ?? (f.kind === "int" ? 1 : 0.01);
       slider.value = f.value;
       slider.setAttribute("aria-label", (f.label || f.key) + " slider");
@@ -119,7 +120,11 @@ export function mountConfig(ctx, host, doc, args, onXml = () => {}) {
   items.append(search);
   layout.append(items, panel);
   host.append(layout);
-  function select(item) {
+  function select(item, selected) {
+    for (const row of items.querySelectorAll("button")) {
+      row.classList.toggle("active", row === selected);
+      row.setAttribute("aria-pressed", String(row === selected));
+    }
     panel.replaceChildren(el("h3", "", item.label || item.title || item.key));
     const fields = fieldsEditor(item.fields);
     panel.append(fields.root);
@@ -166,15 +171,15 @@ export function mountConfig(ctx, host, doc, args, onXml = () => {}) {
         `${data.items?.length || 0} of ${data.totalItems || 0} Items`,
       ),
     );
-    for (const item of data.items || [])
-      items.append(
-        button(
-          item.label || item.title || item.key,
-          () => select(item),
-          "model-row",
-        ),
+    for (const item of data.items || []) {
+      const row = button(
+        item.label || item.title || item.key,
+        () => select(item, row),
+        "model-row",
       );
-    if (data.items?.length) select(data.items[0]);
+      items.append(row);
+    }
+    if (data.items?.length) select(data.items[0], items.querySelector("button"));
     else
       panel.replaceChildren(
         el(

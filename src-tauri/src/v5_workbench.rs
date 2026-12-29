@@ -1923,6 +1923,7 @@ fn keyed_items<'a, 'i>(doc: &'a Document<'i>) -> Vec<(Node<'a, 'i>, String)> {
         .collect()
 }
 struct FieldLocation {
+    rbf_prefix: Option<&'static str>,
     dto: ConfigFieldDto,
     range: std::ops::Range<usize>,
 }
@@ -2057,7 +2058,39 @@ fn infer_field(key: String, name: &str, text: &str, hint: Option<&str>) -> Confi
         description,
     }
 }
+fn attribute_location(
+    key: String,
+    name: &str,
+    attr: vise_vicerpf::roxmltree::Attribute<'_, '_>,
+    hint: Option<&str>,
+    rbf: bool,
+) -> FieldLocation {
+    let range = attr.range_value();
+    let mut rbf_prefix = None;
+    let mut dto = infer_field(key, name, attr.value(), hint);
+    if rbf {
+        // Unmarked RBF attributes (including numeric-looking strings) are text.
+        let (prefix, value) = vise_vicerpf::rbf::typed_value(attr.value()).unwrap_or(("", attr.value()));
+        rbf_prefix = Some(prefix);
+        let (kind, parsed) = match prefix {
+            "float:" => ("float", value.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| json!(v))),
+            "int:" => ("int", value.parse::<i64>().ok().map(|v| json!(v))),
+            "bool:" => ("bool", value.parse::<bool>().ok().map(|v| json!(v))),
+            _ => ("string", None),
+        };
+        if let Some(value) = parsed {
+            dto.kind = kind.into();
+            dto.value = value;
+        } else {
+            dto.kind = "string".into();
+            dto.value = json!(value);
+        }
+    }
+    FieldLocation { dto, range, rbf_prefix }
+}
+
 fn field_locations(item: Node<'_, '_>, xml: &str) -> Vec<FieldLocation> {
+    let rbf = item.document().root_element().has_tag_name("rbf");
     let mut fields = Vec::new();
     for n in item.descendants().filter(|n| n.is_element()) {
         // Nested <Item> nodes own their scalar fields, avoiding ambiguous updates.
@@ -2089,10 +2122,7 @@ fn field_locations(item: Node<'_, '_>, xml: &str) -> Vec<FieldLocation> {
             } else {
                 path.clone()
             };
-            fields.push(FieldLocation {
-                dto: infer_field(key, name, a.value(), hint),
-                range: a.range_value(),
-            });
+            fields.push(attribute_location(key, name, a, hint, rbf));
         } else if !n.children().any(|c| c.is_element()) {
             let text_nodes: Vec<_> = n
                 .children()
@@ -2109,6 +2139,7 @@ fn field_locations(item: Node<'_, '_>, xml: &str) -> Vec<FieldLocation> {
                     path.clone()
                 };
                 fields.push(FieldLocation {
+                    rbf_prefix: None,
                     dto: infer_field(key, name, n.text().unwrap_or("").trim(), hint),
                     range: start..start + trim.len(),
                 });
@@ -2125,10 +2156,7 @@ fn field_locations(item: Node<'_, '_>, xml: &str) -> Vec<FieldLocation> {
             } else {
                 format!("{path}/@{}", a.name())
             };
-            fields.push(FieldLocation {
-                dto: infer_field(key, a.name(), a.value(), None),
-                range: a.range_value(),
-            });
+            fields.push(attribute_location(key, a.name(), a, None, rbf));
         }
     }
     fields
@@ -2233,6 +2261,42 @@ fn explain_document(
         editable: doc.editable,
     })
 }
+fn staged_config(
+    state: &StudioState,
+    chain: &[String],
+    entry_index: usize,
+    file: &str,
+) -> Result<Option<v3::StagedChange>, String> {
+    let rel_path = format!("{}::{file}", chain.join("::"));
+    let staged = state.staged.lock().map_err(|e| e.to_string())?;
+    Ok(staged.iter().find(|change| {
+        !change.bytes.is_empty() && change.rebuild.as_ref().map_or_else(
+            || change.rel_path == rel_path,
+            |job| job.chain == chain && job.entry_index == entry_index,
+        )
+    }).cloned())
+}
+
+fn config_source(
+    state: &StudioState,
+    session: &v3::RpfSession,
+    chain: &[String],
+    entry_index: usize,
+) -> Result<(v3::RpfDocumentDto, String, Option<v3::StagedChange>), String> {
+    let (archive, _) = v3::open_chain(session, chain)?;
+    let entry = archive.entries.get(entry_index).ok_or("entry outside archive")?;
+    let (_, ext, name) = v3::entry_names(&session.exe, vise_vicerpf::nameset::bundled(), entry);
+    let prior = staged_config(state, chain, entry_index, &name)?;
+    let doc = if let Some(change) = &prior {
+        let virt = change.rebuild.as_ref().map_or(entry.virt, |job| job.virt);
+        decode_config_document(&name, &ext, &change.bytes, virt)?
+    } else {
+        let bytes = archive.read(&session.exe, entry).map_err(|e| format!("{e:#}"))?;
+        decode_config_document(&name, &ext, &bytes, entry.virt)?
+    };
+    Ok((doc, ext, prior))
+}
+
 fn inspect_config(
     state: &StudioState,
     chain: &[String],
@@ -2240,11 +2304,9 @@ fn inspect_config(
     item_query: Option<&str>,
 ) -> Result<ExplainedConfigDto, String> {
     let session = v3::session(state, &game(state)?)?;
-    let (_, entry, bytes, ext, name) = v3::read_entry(&session, chain, entry_index)?;
-    let mut explained = explain_document(
-        decode_config_document(&name, &ext, &bytes, entry.virt)?,
-        item_query,
-    )?;
+    let (doc, _, _) = config_source(state, &session, chain, entry_index)?;
+    let name = doc.name.clone();
+    let mut explained = explain_document(doc, item_query)?;
     let g = guide(&format!("{}/{}", v3::archive_label(chain), name));
     explained.title = g.title;
     explained.category = g.category;
@@ -2311,6 +2373,11 @@ fn patch_xml(
             "string" if u.value.is_string() => u.value.as_str().unwrap().into(),
             _ => return Err(format!("Field {} requires a {} value", u.key, f.dto.kind)),
         };
+        let text = match f.rbf_prefix {
+            Some(prefix) => vise_vicerpf::rbf::edited_value(prefix, &text)
+                .map_err(|e| format!("{}: {e:#}", u.key))?,
+            None => text,
+        };
         edits.push((f.range.clone(), escaped(&text)));
     }
     edits.sort_by(|a, b| b.0.start.cmp(&a.0.start));
@@ -2335,8 +2402,7 @@ fn apply_config(
     stage: bool,
 ) -> Result<ApplyConfigResultDto, String> {
     let session = v3::session(state, &game(state)?)?;
-    let (_, entry, bytes, ext, name) = v3::read_entry(&session, chain, entry_index)?;
-    let doc = decode_config_document(&name, &ext, &bytes, entry.virt)?;
+    let (doc, ext, prior) = config_source(state, &session, chain, entry_index)?;
     if !doc.editable {
         return Err("This document format cannot be edited".into());
     }
@@ -2348,15 +2414,37 @@ fn apply_config(
     let xml_text = patch_xml(&doc.text, item_key_value, updates)?;
     // Compile and decode even for a dry run, so a visual edit cannot promise a
     // change that fails the PSO/PSIN/RBF writer on the subsequent stage action.
-    let staged_change = v3::stage_xml(&session, chain, entry_index, &xml_text)?;
+    let staged_change = match prior {
+        Some(mut change) if change.rebuild.is_some() => {
+            let job = change.rebuild.as_mut().unwrap();
+            change.bytes = if change.bytes.starts_with(vise_vicerpf::rbf::MAGIC) {
+                vise_vicerpf::rbf::apply(&xml_text).map_err(|e| format!("{e:#}"))?
+            } else if change.bytes.starts_with(b"PSIN") {
+                vise_vicerpf::pso::apply(&change.bytes, job.virt, &xml_text)
+                    .map_err(|e| format!("{e:#}"))?
+            } else if change.bytes.get(0x10..0x14) == Some(b"0DRP") {
+                let (bytes, virt) = vise_vicerpf::pso::build::build(&change.bytes, job.virt, &xml_text)
+                    .map_err(|e| format!("{e:#}"))?;
+                job.virt = virt;
+                bytes
+            } else if std::str::from_utf8(&change.bytes).is_ok_and(|s| s.trim_start().starts_with('<')) {
+                xml_text.as_bytes().to_vec()
+            } else {
+                return Err("Unsupported staged config format".into());
+            };
+            change.size_bytes = change.bytes.len() as u64;
+            change
+        }
+        _ => v3::stage_xml(&session, chain, entry_index, &xml_text)?,
+    };
     let decoded = decode_config_document(
-        &name,
+        &doc.name,
         &ext,
         &staged_change.bytes,
         staged_change
             .rebuild
             .as_ref()
-            .map_or(entry.virt, |j| j.virt),
+            .map_or(0, |j| j.virt),
     )?;
     let verified =
         Document::parse(&decoded.text).map_err(|e| format!("Compiled config readback: {e}"))?;
@@ -2380,6 +2468,9 @@ fn apply_config(
             .iter()
             .find(|f| f.dto.key == u.key)
             .ok_or("Edited field missing")?;
+        if a.dto.kind != e.dto.kind && e.rbf_prefix.is_some() {
+            return Err(format!("Compiled config changed the RBF type of {}", u.key));
+        }
         let equal = match (a.dto.value.as_f64(), e.dto.value.as_f64()) {
             (Some(a), Some(e)) => (a - e).abs() <= 1e-5 * e.abs().max(1.0),
             _ => a.dto.value == e.dto.value,
@@ -2711,6 +2802,47 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn visual_rbf_edits_keep_binary_types() {
+        use vise_vicerpf::rbf;
+        let bytes = rbf::apply(r#"<rbf><Root><Item key="car"><fMass value="float:1500.0"/><Count value="int:3"/><Enabled value="bool:true"/><Position x="float:1.0" y="float:2.0" z="float:3.0"/></Item></Root></rbf>"#).unwrap();
+        let xml = rbf::to_xml(&bytes).unwrap();
+        let doc = explain_document(
+            v3::document_of("settings.rbf", "rbf", &bytes, 0).unwrap(),
+            None,
+        ).unwrap();
+        let fields = &doc.items[0].fields;
+        for (key, kind) in [("fMass", "float"), ("Count", "int"), ("Enabled", "bool"), ("Position/@x", "float")] {
+            assert_eq!(fields.iter().find(|f| f.key == key).unwrap().kind, kind);
+        }
+        let updates = [("fMass", json!(1600.5)), ("Count", json!(5)), ("Enabled", json!(false)), ("Position/@x", json!(4.5))]
+            .map(|(key, value)| ConfigFieldUpdate { key: key.into(), value });
+        let edited = patch_xml(&xml, "car", &updates).unwrap();
+        let back = rbf::to_xml(&rbf::apply(&edited).unwrap()).unwrap();
+        for token in ["float:1600.5", "int:5", "bool:false", "float:4.5"] {
+            assert!(back.contains(token), "{back}");
+        }
+    }
+
+    #[test]
+    fn sequential_config_edits_use_the_staged_entry() {
+        let state = StudioState::new();
+        let chain = vec!["main.rpf".to_string()];
+        let stock = "<Root><Item key='car'><Mass value='1'/><Count value='2'/></Item></Root>";
+        let first = patch_xml(stock, "car", &[ConfigFieldUpdate { key: "Mass".into(), value: json!(3) }]).unwrap();
+        let bytes = first.into_bytes();
+        v3::stage_push(&state, v3::StagedChange {
+            id: "test".into(), kind: "meta".into(), title: "file.meta".into(),
+            target: chain[0].clone(), source: "editor".into(), size_bytes: bytes.len() as u64,
+            rel_path: "main.rpf::file.meta".into(), bytes, rebuild: None,
+        }).unwrap();
+        assert!(staged_config(&state, &chain, 0, "other.meta").unwrap().is_none());
+        let prior = staged_config(&state, &chain, 0, "file.meta").unwrap().unwrap();
+        let doc = decode_config_document("file.meta", "meta", &prior.bytes, 0).unwrap();
+        let second = patch_xml(&doc.text, "car", &[ConfigFieldUpdate { key: "Count".into(), value: json!(4) }]).unwrap();
+        assert_eq!(second, stock.replace("'1'", "'3'").replace("'2'", "'4'"));
+    }
+
     #[test]
     fn standard_xml_parse_and_surgical_patch() {
         let xml="<?xml version=\"1.0\"?>\r\n<Handling><!--keep--><Item type='CHandlingData'>\r\n  <handlingName>COMET7</handlingName>\r\n  <fMass value=\"1500\"/> <Enabled value='true'/> <Count value='4'/>\r\n</Item><Item><handlingName>OTHER</handlingName><fMass value=\"900\"/></Item></Handling>";

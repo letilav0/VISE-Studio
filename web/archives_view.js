@@ -95,7 +95,7 @@ export function mount(ctx, options = {}) {
     }
     await documentView(e);
   }
-  async function documentView(e) {
+  async function documentView(e, initialTab) {
     placementLife?.dispose();
     configLife?.dispose();
     const id = ++seq;
@@ -123,9 +123,10 @@ export function mount(ctx, options = {}) {
         hex = el("pre", "hex-view pane-scroll"),
         feedback = el("div", "inline-feedback");
       editor.setAttribute("aria-label", "XML editor");
-      editor.value = d.text || "";
+      const originalXml = d.text?.trim() ? d.text : explained.rawXml || "";
+      editor.value = originalXml;
       editor.spellcheck = false;
-      editor.readOnly = !d.editable || editor.value.length > 1048576;
+      editor.readOnly = !(d.text?.trim() ? d.editable : explained.editable) || editor.value.length > 1048576;
       hex.textContent = (d.hexBytes || []).reduce(
         (out, b, i) =>
           out +
@@ -136,6 +137,9 @@ export function mount(ctx, options = {}) {
           " ",
         "",
       );
+      const shown = d.hexBytes?.length || 0;
+      if (shown < d.size)
+        hex.prepend(el("span", "muted", `Preview truncated. Showing ${bytes(shown)} of ${bytes(d.size)}.\n\n`));
       hex.hidden = true;
       const visual = el("div", "config-visual pane-scroll");
       visual.hidden = true;
@@ -181,7 +185,7 @@ export function mount(ctx, options = {}) {
       );
       stage.disabled = true;
       editor.oninput = () =>
-        (stage.disabled = editor.readOnly || editor.value === d.text);
+        (stage.disabled = editor.readOnly || editor.value === originalXml);
       toolbar.append(
         button("Back to archive", () => {
           life.ready = load();
@@ -206,7 +210,7 @@ export function mount(ctx, options = {}) {
           stage.disabled = true;
         });
       selectTab(
-        options.tab ||
+        initialTab ||
           (isZmap ? "placements" : explained.items?.length ? "visual" : "xml"),
       );
       if (placementsPromise) {
@@ -439,6 +443,6 @@ export function mount(ctx, options = {}) {
     configLife?.dispose();
     clearTimeout(timer);
   });
-  life.ready = options.entry ? documentView(options.entry) : load();
+  life.ready = options.entry ? documentView(options.entry, options.tab) : load();
   return life;
 }

@@ -442,11 +442,31 @@ pub fn to_xml(d: &[u8]) -> Result<String> {
 
 // ---- XML to tree ----
 
+/// Split only wire-type markers. A numeric-looking unmarked attribute is a string.
+pub fn typed_value(s: &str) -> Option<(&'static str, &str)> {
+    KINDS.iter().find_map(|&prefix| s.strip_prefix(prefix).map(|value| (prefix, value)))
+}
+
+/// Visual edits supply the payload alone. Preserve the donor's token kind and
+/// escape literal strings that would otherwise acquire a type on the next read.
+pub fn edited_value(prefix: &str, value: &str) -> Result<String> {
+    let encoded = if prefix.is_empty() && typed_value(value).is_some() {
+        format!("str:{value}")
+    } else {
+        format!("{prefix}{value}")
+    };
+    read_value(&encoded, true)?;
+    Ok(encoded)
+}
+
 fn read_value(s: &str, wide: bool) -> Result<Value> {
     let bad = || format!("{s:?} is not a value of its kind");
-    Ok(if let Some(t) = s.strip_prefix("int:") {
+    let Some((prefix, t)) = typed_value(s) else {
+        return Ok(Value::Str(s.as_bytes().to_vec()));
+    };
+    Ok(if prefix == "int:" {
         Value::Int(t.parse::<i64>().with_context(bad)?)
-    } else if let Some(t) = s.strip_prefix("float:") {
+    } else if prefix == "float:" {
         let hex = t.strip_prefix("0x");
         Value::Float(match (hex, wide) {
             (Some(h), true) => f64::from_bits(u64::from_str_radix(h, 16).with_context(bad)?),
@@ -454,10 +474,10 @@ fn read_value(s: &str, wide: bool) -> Result<Value> {
             (None, true) => t.parse::<f64>().with_context(bad)?,
             (None, false) => t.parse::<f32>().with_context(bad)? as f64,
         })
-    } else if let Some(t) = s.strip_prefix("bool:") {
+    } else if prefix == "bool:" {
         Value::Bool(match t { "true" => true, "false" => false, _ => bail!(bad()) })
     } else {
-        Value::Str(s.strip_prefix("str:").unwrap_or(s).as_bytes().to_vec())
+        Value::Str(t.as_bytes().to_vec())
     })
 }
 
@@ -532,3 +552,18 @@ pub fn apply(xml: &str) -> Result<Vec<u8>> {
     Doc { version, root }.bytes()
 }
 
+
+#[test]
+fn typed_scalar_tokens_survive_edits() {
+    for version in ["", " version='1'"] {
+        let xml = format!("<rbf{version}><Root label='str:int:9'><Mass value='float:1500.0'/><Count value='int:2'/><Enabled value='bool:true'/></Root></rbf>");
+        let stock = to_xml(&apply(&xml).unwrap()).unwrap();
+        assert_eq!(edited_value("float:", "1200").unwrap(), "float:1200");
+        assert_eq!(edited_value("", "int:5").unwrap(), "str:int:5");
+        assert!(edited_value("bool:", "yes").is_err());
+        let edited = stock.replace("1500.0", "1600.5").replace("int:2", "int:3").replace("bool:true", "bool:false");
+        let bytes = apply(&edited).unwrap();
+        assert_eq!(to_xml(&bytes).unwrap(), edited);
+        assert!(apply(&edited.replace("int:3", "int:3.5")).is_err());
+    }
+}
