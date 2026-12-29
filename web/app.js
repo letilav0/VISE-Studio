@@ -36,7 +36,7 @@ const destinations = [
 function log(message) {
   const line = String(message?.message || message);
   $("#status-text").textContent = line;
-  $("#console").append(el("div", "", line));
+  $("#console-log").append(el("div", "", line));
 }
 function toast(message) {
   $("#toast").textContent = message;
@@ -144,15 +144,28 @@ async function bootstrap(data) {
   $("#runtime").textContent = unlocked ? "RPF9 Unlocked" : "Select Game Folder";
   $("#runtime").className = unlocked ? "runtime-ok" : "runtime-cta";
   $("#runtime").onclick = () => run(pickFolder);
-  $("#runner").replaceChildren();
-  for (const r of state.bootstrap.runners) {
-    const o = el("option", "", r.label);
-    o.value = r.id;
-    $("#runner").append(o);
+  const saved = localStorage.getItem("vise.runnerPath");
+  const runners = state.bootstrap.runners;
+  for (const r of runners) {
+    if (runners.some((other) => other !== r && other.id === r.id)) r.id = r.path;
   }
-  if (!state.bootstrap.runners.some((r) => r.id === state.runnerId))
-    state.runnerId = state.bootstrap.runners[0]?.id || "";
-  $("#runner").value = state.runnerId;
+  const target = saved ? runners.find((r) => r.path === saved) : runner();
+  renderRunners();
+  if ((!preview || window.__VISE_MOCK__) && (target || saved || runners.length)) {
+    try {
+      await selectRunner(target?.path || saved || state.bootstrap.runners[0].path);
+    } catch (error) {
+      log(error);
+      const fallback = runners[0]?.path;
+      if (fallback && fallback !== (target?.path || saved)) {
+        await run(() => selectRunner(fallback));
+      } else {
+        setRunner(null);
+      }
+    }
+  } else {
+    setRunner(target || state.bootstrap.runners[0]);
+  }
   nav();
 }
 async function show(view = "home", options = {}) {
@@ -186,7 +199,7 @@ async function show(view = "home", options = {}) {
   current = life;
   window.__VISE_STUDIO__.current = life;
   await life.ready;
-  if (id === navigation)
+  if (id === navigation && !state.booting)
     log(
       preview
         ? "Browser preview \u00b7 Synthetic assets \u00b7 " +
@@ -207,64 +220,217 @@ function palette(open) {
     $("#palette input").focus();
   }
 }
+const commands = [
+  ...destinations.map(([id, name]) => [name, () => show(id)]),
+  ["Vehicles", () => show("vehicles")],
+  ["Open Local Model", pickModel],
+  ["Select Game Folder", pickFolder],
+  ["Select Runner Folder", () => selectRunner(null)],
+  ["Reload DevBridge", reloadScripts],
+  ["Toggle Theme", () => $("#theme").click()],
+  ["Toggle Console", toggleConsole],
+];
+let selected = 0;
+function highlight(index) {
+  const items = $("#palette-results").children;
+  if (!items.length) return;
+  selected = (index + items.length) % items.length;
+  Array.from(items).forEach((item, i) =>
+    item.setAttribute("aria-selected", String(i === selected)),
+  );
+  items[selected].scrollIntoView({ block: "nearest" });
+}
 function renderCommands(q) {
-  $("#palette-results").replaceChildren();
-  for (const [id, label] of destinations.filter((d) =>
-    d[1].toLowerCase().includes(q.toLowerCase()),
-  ))
-    $("#palette-results").append(
-      button(
-        label,
-        () => {
-          palette(false);
-          show(id);
-        },
-        "palette-command",
-      ),
-    );
+  const results = $("#palette-results");
+  results.replaceChildren();
+  for (const [label, action] of commands) {
+    if (!label.toLowerCase().includes(q.trim().toLowerCase())) continue;
+    results.append(button(label, () => {
+      palette(false);
+      run(action);
+    }, destinations.some(([, name]) => name === label) ? "palette-command" : "palette-action"));
+  }
+  highlight(0);
 }
 $("#palette input").oninput = (e) => renderCommands(e.target.value);
 $("#palette-close").onclick = () => palette(false);
+$("#palette").onclick = (e) => {
+  if (e.target === $("#palette")) palette(false);
+};
 $("#commands").onclick = () => palette(true);
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     palette($("#palette").hidden);
+    return;
   }
+  if ($("#palette").hidden) return;
   if (e.key === "Escape") palette(false);
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    highlight(selected + (e.key === "ArrowDown" ? 1 : -1));
+  }
+  if (e.key === "Enter" && e.target === $("#palette input")) {
+    e.preventDefault();
+    $("#palette-results").children[selected]?.click();
+  }
 });
-$("#console-toggle").onclick = () =>
-  ($("#console").hidden = !$("#console").hidden);
-$("#runner-mods").onclick = () => show("staged", { installed: true });
-$("#theme").onclick = () => {
-  const on = document.documentElement.dataset.theme !== "midnight";
-  document.documentElement.dataset.theme = on ? "midnight" : "vice-dusk";
-  $("#theme").setAttribute("aria-pressed", String(on));
-};
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem("vise.theme", theme);
+  $("#theme").textContent = theme === "dark" ? "Light mode" : "Dark mode";
+  $("#theme").setAttribute("aria-pressed", String(theme === "light"));
+}
+applyTheme(localStorage.getItem("vise.theme") === "light" ? "light" : "dark");
+$("#theme").onclick = () =>
+  applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+
+let pingId = 0;
+async function ping() {
+  const id = ++pingId;
+  const bridge = $("#bridge");
+  bridge.textContent = "DevBridge \u00b7 Checking...";
+  try {
+    const status = await invoke("devbridge_ping");
+    if (id !== pingId) return;
+    bridge.textContent = status.connected ? "DevBridge \u00b7 Live" : "DevBridge \u00b7 Offline";
+    bridge.title = [status.endpoint, status.detail].filter(Boolean).join(" \u00b7 ");
+  } catch (error) {
+    if (id !== pingId) return;
+    bridge.textContent = "DevBridge \u00b7 Offline";
+    bridge.title = String(error);
+  }
+}
+$("#bridge").onclick = ping;
+
+function renderRunners() {
+  const select = $("#runner");
+  select.replaceChildren();
+  if (!runner()) select.append(new Option("No runner", ""));
+  for (const r of state.bootstrap.runners) {
+    const option = new Option(r.label, r.id);
+    option.title = r.path;
+    select.append(option);
+  }
+  select.append(new Option("Browse Runner Folder...", "browse"));
+  select.value = state.runnerId;
+}
+function setRunner(next) {
+  state.runnerId = next?.id || "";
+  if (next) {
+    localStorage.setItem("vise.runner", next.id);
+    localStorage.setItem("vise.runnerPath", next.path);
+  }
+  renderRunners();
+  const homeStatus = $('[data-view="home"] .home-status');
+  if (homeStatus) {
+    homeStatus.textContent = homeStatus.textContent.replace(/Runner: .*$/, () =>
+      "Runner: " + (next?.label || "None selected"));
+  }
+  const target = $(".runner-target");
+  if (target) {
+    target.textContent = "Target VISE Runner: " + (next?.label || "Choose a runner in the top bar");
+    $('.mod-form input')?.dispatchEvent(new Event("input"));
+    $(".installed-mods")?.replaceChildren();
+  }
+  ping();
+  if (!$("#console").hidden) openPanel(panel === "reload" ? "studio" : panel);
+}
+async function selectRunner(path) {
+  const select = $("#runner");
+  select.disabled = true;
+  try {
+    const demo = preview && !window.__VISE_MOCK__ && path;
+    const next = demo
+      ? state.bootstrap.runners.find((r) => r.path === path)
+      : await invoke("studio_select_runner_folder", { path });
+    if (!next) return;
+    const list = state.bootstrap.runners;
+    const known = list.find((r) => r.path === next.path);
+    if (known) Object.assign(known, next, { id: known.id });
+    else {
+      if (list.some((r) => r.id === next.id)) next.id = next.path;
+      list.push(next);
+    }
+    setRunner(known || next);
+  } finally {
+    select.value = state.runnerId;
+    select.disabled = false;
+  }
+}
 $("#runner").onchange = () => {
-  state.runnerId = $("#runner").value;
-  localStorage.setItem("vise.runner", state.runnerId);
-  show(state.view);
+  const value = $("#runner").value;
+  if (value === "browse") return run(() => selectRunner(null));
+  const next = state.bootstrap.runners.find((r) => r.id === value);
+  if (next) return run(() => selectRunner(next.path));
 };
+$("#runner-mods").onclick = () => show("staged", { installed: true });
+
+let panel = "studio", request = 0;
+function toggleConsole() {
+  $("#console").hidden = !$("#console").hidden;
+  if (!$("#console").hidden) openPanel(panel);
+}
+async function bridgeAction(command, args = {}) {
+  const id = ++request;
+  const output = $("#bridge-output");
+  output.textContent = "Waiting for DevBridge...";
+  try {
+    const result = await invoke(command, args);
+    if (id !== request) return;
+    output.textContent = result.entries?.map?.((entry) =>
+      "[" + entry.level + "] " + entry.message).join("\n") ||
+      (result.entries?.length === 0 ? "No game logs." :
+        typeof result === "string" ? result : JSON.stringify(result, null, 2));
+  } catch (error) {
+    if (id === request) output.textContent = String(error.message || error);
+  } finally {
+    if (id === request) ping();
+  }
+}
+function openPanel(name) {
+  panel = name;
+  ++request;
+  $("#console").hidden = false;
+  $("#console-log").hidden = name !== "studio";
+  $("#repl").hidden = name !== "eval";
+  $("#bridge-output").hidden = name === "studio";
+  $("#bridge-output").textContent = "";
+  for (const tab of document.querySelectorAll("[data-panel]"))
+    tab.setAttribute("aria-pressed", String(tab.dataset.panel === name));
+  if (name === "logs") bridgeAction("studio_devbridge_logs", { limit: 200 });
+  if (name === "perf") bridgeAction("studio_devbridge_perf");
+  if (name === "eval") $("#repl-code").focus();
+}
+function reloadScripts() {
+  openPanel("reload");
+  return bridgeAction("devbridge_reload");
+}
+for (const tab of document.querySelectorAll("[data-panel]"))
+  tab.onclick = () => openPanel(tab.dataset.panel);
+$("#repl").onsubmit = (event) => {
+  event.preventDefault();
+  const code = $("#repl-code").value;
+  if (code.trim()) bridgeAction("studio_devbridge_eval", { code });
+};
+$("#bridge-reload").onclick = reloadScripts;
+$("#console-toggle").onclick = toggleConsole;
+$("#console-close").onclick = toggleConsole;
 window.__VISE_STUDIO__ = { state, show, current: null, refreshStaged };
-await show("home");
+const loading = {
+  dispose: () => $("#stage").removeAttribute("aria-busy"),
+};
+current = window.__VISE_STUDIO__.current = loading;
+nav();
 try {
   await bootstrap(await invoke("studio_bootstrap"));
 } catch (e) {
   await bootstrap({});
   toast(String(e.message || e));
 }
-try {
-  await refreshStaged();
-} catch (e) {
-  log(String(e.message || e));
-}
+await run(refreshStaged);
 state.booting = false;
-await show(state.view);
-invoke("devbridge_ping")
-  .then((s) => {
-    $("#bridge").textContent =
-      "DevBridge \u00b7 " +
-      (s.connected || s.live || s.status === "live" ? "Live" : "Offline");
-  })
-  .catch(() => {});
+$("#stage").removeAttribute("aria-busy");
+if (current === loading) await show("home");
+else if (current) log("Game data loaded");

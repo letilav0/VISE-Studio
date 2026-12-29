@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use crate::state::{DevBridgeConfig, StudioState, APP_VERSION};
 
 use serde::Serialize;
 use tauri::State;
@@ -16,7 +16,7 @@ use vise_hash::{hash64_ascii_lower, joaat32};
 use vise_meta::{
     detect_magic, inspect_zbn, inspect_zmap, inspect_ztyp, psin_to_meta_tree, rbf0_to_meta_tree,
 };
-use vise_push::{detect_runners, reload};
+use vise_push::{detect_runners, DevBridgeSettings};
 use vise_rsc8::parse_header as parse_rsc8;
 use vise_rpf9::{parse_header as parse_rpf_header, parse_plain, read_hex_preview, report_file, scan_nested_rpf9, NoKey, TocKeySource};
 use vise_studio_api::MeshBuffers;
@@ -362,12 +362,12 @@ pub(crate) fn bootstrap_base(game_override: Option<String>) -> BootstrapResponse
     if let Some(dir) = manager_game_dir() {
         game_candidates.push(dir);
     }
-    if let Some(dir) = game_override.and_then(|p| existing_dir(&p)) {
-        game_candidates.insert(0, dir);
-    } else if let Some(hint) = crate::v3::hint_game() {
-        game_candidates.push(display_path(&hint));
-    }
-    let game_dir = prefer_build(game_candidates);
+    let game_dir = game_override.clone().or_else(|| {
+        if let Some(hint) = crate::v3::hint_game() {
+            game_candidates.push(display_path(&hint));
+        }
+        prefer_build(game_candidates)
+    });
 
     let mut runners = Vec::new();
     for runner in detected {
@@ -381,11 +381,9 @@ pub(crate) fn bootstrap_base(game_override: Option<String>) -> BootstrapResponse
             let candidate = Path::new(&path).join("mods");
             existing_dir(&display_path(&candidate))
         };
-        let game = runner
-            .game_dir
-            .as_deref()
-            .and_then(existing_dir)
-            .or_else(|| game_dir.clone());
+        let game = game_override.clone().or_else(|| {
+            runner.game_dir.as_deref().and_then(existing_dir).or_else(|| game_dir.clone())
+        });
         runners.push(RunnerDto {
             id: runner.runner_id.clone(),
             label: runner_label(&runner.runner_id, &runner.version),
@@ -421,7 +419,7 @@ pub(crate) fn bootstrap_base(game_override: Option<String>) -> BootstrapResponse
     }
 
     BootstrapResponse {
-        version: "0.3.0".into(),
+        version: APP_VERSION.into(),
         build: GAME_BUILD.into(),
         runners,
         game_dir,
@@ -1068,10 +1066,14 @@ pub fn list_ttpf_entries(
     cache: State<'_, TtpfCache>,
 ) -> Result<TtpfEntryPage, String> {
     with_pool(&cache, &path, |pool| {
-        let (_, all) = pool.list_entries(0, usize::MAX, None, None);
-        let mut formats: Vec<String> = all.iter().map(|e| e.format_name.clone()).collect();
-        formats.sort();
-        formats.dedup();
+        let mut cached = cache.1.lock().map_err(lock_err)?;
+        let formats = cached.entry(pool.info().path).or_insert_with(|| {
+            let (_, all) = pool.list_entries(0, usize::MAX, None, None);
+            let mut names: Vec<_> = all.into_iter().map(|entry| entry.format_name).collect();
+            names.sort();
+            names.dedup();
+            names
+        });
         let (total, page) = pool.list_entries(
             offset,
             limit,
@@ -1082,7 +1084,7 @@ pub fn list_ttpf_entries(
             total,
             offset,
             limit,
-            formats,
+            formats: formats.clone(),
             entries: page.iter().map(entry_dto).collect(),
         })
     })
@@ -1337,7 +1339,7 @@ pub fn reveal_in_explorer(path: String) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{shown}"))
+            .raw_arg(format!("/select,\"{shown}\""))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|err| err.to_string())?;
@@ -1359,31 +1361,123 @@ pub fn hash_lookup(input: String) -> HashResult {
     }
 }
 
-#[tauri::command]
-pub fn devbridge_ping() -> DevBridgeStatus {
-    let endpoint = "127.0.0.1:19660".to_string();
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 19660));
-    match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
-        Ok(_) => DevBridgeStatus {
-            connected: true,
-            endpoint,
-            detail: "tcp open".into(),
-        },
-        Err(err) => DevBridgeStatus {
-            connected: false,
-            endpoint,
-            detail: err.to_string(),
-        },
+pub(crate) fn fallback_bridge() -> DevBridgeConfig {
+    let mut config = DevBridgeConfig::default();
+    if let Ok(url) = std::env::var("VISE_DEV_BRIDGE_URL") {
+        if let Some((host, port)) = url.trim_end_matches('/').strip_prefix("http://")
+            .and_then(|s| s.rsplit_once(':'))
+        {
+            config.host = host.trim_matches(['[', ']']).into();
+            config.port = port.parse().unwrap_or(config.port);
+        }
+    }
+    if let Ok(host) = std::env::var("VISE_DEV_BRIDGE_HOST") {
+        config.host = host;
+    }
+    if let Ok(port) = std::env::var("VISE_DEV_BRIDGE_PORT") {
+        config.port = port.parse().unwrap_or(config.port);
+    }
+    config.token = std::env::var("VISE_DEV_BRIDGE_TOKEN").ok();
+    config
+}
+
+pub fn active_devbridge_settings(state: &StudioState, runner_override: Option<&str>) -> DevBridgeSettings {
+    let selected = state.runner.lock().ok().and_then(|runner| runner.clone());
+    let root = runner_override.map(Path::new).or(selected.as_deref());
+    if let Some(settings) = root.and_then(|path| vise_push::dev_bridge_settings_from_ini(path).ok()) {
+        return settings;
+    }
+    let config = if runner_override.is_some() && root != selected.as_deref() {
+        fallback_bridge()
+    } else {
+        state.bridge.lock().map(|cfg| cfg.clone()).unwrap_or_else(|_| fallback_bridge())
+    };
+    DevBridgeSettings {
+        host: config.host,
+        port: config.port,
+        token: config.token,
+        enabled: true,
     }
 }
 
 #[tauri::command]
-pub fn devbridge_reload() -> Result<String, String> {
-    let status = devbridge_ping();
-    if !status.connected {
-        return Err(format!("DevBridge offline ({})", status.detail));
+pub fn studio_select_runner_folder(path: Option<String>, state: State<'_, StudioState>) -> Result<Option<RunnerDto>, String> {
+    let Some(path) = path.or_else(pick_folder) else { return Ok(None) };
+    let runner = vise_push::inspect_runner_dir(Path::new(&path)).map_err(e)?;
+    let root = PathBuf::from(&runner.path);
+    let settings = active_devbridge_settings(&state, Some(&runner.path));
+    let mut selected = state.runner.lock().map_err(lock_err)?;
+    *state.bridge.lock().map_err(lock_err)? = DevBridgeConfig {
+        host: settings.host,
+        port: settings.port,
+        token: settings.token,
+    };
+    *selected = Some(root.clone());
+    Ok(Some(RunnerDto {
+        label: runner_label(&runner.runner_id, &runner.version),
+        id: runner.runner_id,
+        version: runner.version,
+        path: runner.path,
+        game_dir: runner.game_dir,
+        mods_dir: existing_dir(&display_path(&root.join("mods"))),
+    }))
+}
+
+fn ping_bridge(settings: DevBridgeSettings) -> DevBridgeStatus {
+    let health = settings.ping();
+    DevBridgeStatus {
+        connected: health.reachable,
+        endpoint: format!("{}:{}", settings.host, settings.port),
+        detail: health.detail.or(health.version).unwrap_or_default(),
     }
-    reload("127.0.0.1", 19660, None).map_err(e)
+}
+
+// The install path in v3 calls these two zero-argument functions directly.
+pub static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+fn install_bridge() -> DevBridgeSettings {
+    use tauri::Manager;
+    if let Some(app) = APP_HANDLE.get() {
+        return active_devbridge_settings(&app.state::<StudioState>(), None);
+    }
+    active_devbridge_settings(&StudioState::new(), None)
+}
+
+pub fn devbridge_ping() -> DevBridgeStatus {
+    ping_bridge(install_bridge())
+}
+
+pub fn devbridge_reload() -> Result<String, String> {
+    install_bridge().reload().map_err(e)
+}
+
+pub mod bridge_ipc {
+    use super::*;
+
+    #[tauri::command]
+    pub async fn devbridge_ping(state: State<'_, StudioState>, runner_root: Option<String>) -> Result<DevBridgeStatus, String> {
+        Ok(ping_bridge(active_devbridge_settings(&state, runner_root.as_deref())))
+    }
+
+    #[tauri::command]
+    pub async fn devbridge_reload(state: State<'_, StudioState>, runner_root: Option<String>) -> Result<String, String> {
+        active_devbridge_settings(&state, runner_root.as_deref()).reload().map_err(e)
+    }
+}
+
+#[tauri::command]
+pub async fn studio_devbridge_logs(state: State<'_, StudioState>, limit: Option<usize>, runner_root: Option<String>) -> Result<serde_json::Value, String> {
+    active_devbridge_settings(&state, runner_root.as_deref()).get_logs(limit.unwrap_or(200)).map_err(e)
+}
+
+#[tauri::command]
+pub async fn studio_devbridge_perf(state: State<'_, StudioState>, runner_root: Option<String>) -> Result<serde_json::Value, String> {
+    active_devbridge_settings(&state, runner_root.as_deref()).get_perf().map_err(e)
+}
+
+#[tauri::command]
+pub async fn studio_devbridge_eval(state: State<'_, StudioState>, code: String, runner_root: Option<String>) -> Result<String, String> {
+    active_devbridge_settings(&state, runner_root.as_deref()).eval_luau(&code).map_err(e)
 }
 
 pub fn run_self_test() -> Result<String, String> {
@@ -1481,7 +1575,7 @@ pub fn run_self_test() -> Result<String, String> {
     let built = vise_project::packager::package(vise_project::PackageRequest {
         id: "studio.selftest".into(),
         name: "Studio Self Test".into(),
-        version: "0.1.0".into(),
+        version: APP_VERSION.into(),
         author: "vise-studio".into(),
         allow_executables: false,
         output: out.clone(),

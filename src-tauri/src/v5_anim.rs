@@ -2387,12 +2387,11 @@ fn live_sync(
     }
 }
 #[tauri::command]
-pub fn studio_anim_live_sync(action: String, payload: Value) -> Result<Value, String> {
-    let origin = bridge_origin(
-        &std::env::var("VISE_DEV_BRIDGE_URL").unwrap_or_else(|_| "http://127.0.0.1:19660".into()),
-    )?;
-    let token = std::env::var("VISE_DEV_BRIDGE_TOKEN").unwrap_or_default();
-    live_sync(&action, payload, &origin, &token)
+pub fn studio_anim_live_sync(action: String, payload: Value, state: tauri::State<'_, StudioState>) -> Result<Value, String> {
+    let settings = crate::commands::active_devbridge_settings(&state, None);
+    let host = if settings.host == "::1" { "[::1]" } else { &settings.host };
+    let origin = bridge_origin(&format!("http://{host}:{}", settings.port))?;
+    live_sync(&action, payload, &origin, settings.token.as_deref().unwrap_or_default())
 }
 
 #[cfg(test)]

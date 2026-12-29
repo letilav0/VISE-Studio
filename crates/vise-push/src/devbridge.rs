@@ -5,7 +5,7 @@
 //! in `vise.ini` sets a token, requests send `Authorization: Bearer <token>`.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -26,20 +26,37 @@ pub struct DevBridgeSettings {
 ///
 /// Missing section yields the stock defaults (`127.0.0.1:19660`, no token).
 pub fn dev_bridge_settings_from_ini(path: &Path) -> StudioResult<DevBridgeSettings> {
+    if !path.is_dir() {
+        return read_ini(path).map(|(settings, _)| settings);
+    }
+    let root = path.join("vise.ini");
+    if root.is_file() {
+        let (settings, found) = read_ini(&root)?;
+        if found {
+            return Ok(settings);
+        }
+    }
+    read_ini(&path.join("plugins/vise.ini")).map(|(settings, _)| settings)
+}
+
+fn read_ini(path: &Path) -> StudioResult<(DevBridgeSettings, bool)> {
     let text = std::fs::read_to_string(path).map_err(|err| {
         StudioError::io(err.to_string()).with_path(path.display().to_string())
     })?;
+    let mut found = false;
     let mut in_section = false;
+    let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 19660;
     let mut token: Option<String> = None;
     let mut enabled = false;
-    for raw_line in text.lines() {
+    for raw_line in text.trim_start_matches('\u{feff}').lines() {
         let line = strip_ini_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
             in_section = line[1..line.len() - 1].trim().eq_ignore_ascii_case("dev_bridge");
+            found |= in_section;
             continue;
         }
         if !in_section {
@@ -49,25 +66,55 @@ pub fn dev_bridge_settings_from_ini(path: &Path) -> StudioResult<DevBridgeSettin
             continue;
         };
         let key = key.trim();
-        let value = unquote(value.trim());
+        let value = unquote(value.trim()).trim().to_owned();
+        if value.is_empty() {
+            continue;
+        }
         if key.eq_ignore_ascii_case("port") {
-            if let Ok(p) = value.parse::<u16>() {
+            if let Ok(p @ 1..) = value.parse::<u16>() {
                 port = p;
             }
-        } else if key.eq_ignore_ascii_case("token") {
-            if !value.is_empty() {
-                token = Some(value);
-            }
+        } else if key.eq_ignore_ascii_case("host") {
+            host = value;
+        } else if key.eq_ignore_ascii_case("token") || key.eq_ignore_ascii_case("auth_token") {
+            token = Some(value);
         } else if key.eq_ignore_ascii_case("enabled") {
             enabled = matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
     }
-    Ok(DevBridgeSettings {
-        host: "127.0.0.1".to_string(),
+    Ok((DevBridgeSettings {
+        host,
         port,
         token,
         enabled,
-    })
+    }, found))
+}
+
+impl DevBridgeSettings {
+    pub fn ping(&self) -> DevBridgeHealthDto {
+        health(&self.host, self.port, self.token.as_deref())
+    }
+
+    pub fn reload(&self) -> StudioResult<String> {
+        reload(&self.host, self.port, self.token.as_deref())
+    }
+
+    pub fn eval_luau(&self, code: &str) -> StudioResult<String> {
+        eval_luau(&self.host, self.port, self.token.as_deref(), code)
+    }
+
+    pub fn get_perf(&self) -> StudioResult<Value> {
+        perf(&self.host, self.port, self.token.as_deref())
+    }
+
+    pub fn get_logs(&self, limit: usize) -> StudioResult<Value> {
+        let path = format!("/v1/logs?limit={}", limit.clamp(1, 1024));
+        let (status, body) = exchange(
+            &self.host, self.port, self.token.as_deref(), "GET", &path, None, None,
+        )?;
+        expect_ok(status, &body)?;
+        serde_json::from_slice(&body).map_err(|err| StudioError::invalid_format(err.to_string()))
+    }
 }
 
 /// `GET /v1/health`. Connection failures stay in the DTO (`reachable: false`).
@@ -175,14 +222,29 @@ fn exchange(
     body: Option<&[u8]>,
     content_type: Option<&str>,
 ) -> StudioResult<(u16, Vec<u8>)> {
-    if host.is_empty() || path.is_empty() || !path.starts_with('/') {
+    if host.contains(['\r', '\n']) || host.is_empty() || path.is_empty() || !path.starts_with('/') {
         return Err(StudioError::invalid_argument("dev bridge host or path is invalid"));
     }
-    let mut stream = TcpStream::connect((host, port)).map_err(|err| {
+    if token.is_some_and(|value| value.contains(['\r', '\n'])) {
+        return Err(StudioError::invalid_argument("invalid DevBridge token"));
+    }
+    let mut stream = (host, port).to_socket_addrs().and_then(|addresses| {
+        let started = Instant::now();
+        let mut last = std::io::ErrorKind::AddrNotAvailable.into();
+        for address in addresses {
+            let Some(remaining) = TIMEOUT.checked_sub(started.elapsed()) else { break };
+            match TcpStream::connect_timeout(&address, remaining) {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    }).map_err(|err| {
         StudioError::live_bridge(format!("dev bridge {host}:{port} unreachable: {err}"))
     })?;
-    stream.set_read_timeout(Some(TIMEOUT)).ok();
-    stream.set_write_timeout(Some(TIMEOUT)).ok();
+    stream.set_read_timeout(Some(TIMEOUT))
+        .and_then(|_| stream.set_write_timeout(Some(TIMEOUT)))
+        .map_err(|err| StudioError::live_bridge(format!("dev bridge timeout setup failed: {err}")))?;
 
     let body = body.unwrap_or(b"");
     let mut req = format!(
@@ -240,9 +302,10 @@ fn parse_response(raw: &[u8]) -> StudioResult<(u16, Vec<u8>)> {
     }
     let mut body = raw[sep + 4..].to_vec();
     if let Some(len) = content_length {
-        if body.len() > len {
-            body.truncate(len);
+        if body.len() < len {
+            return Err(StudioError::invalid_format("incomplete dev bridge response"));
         }
+        body.truncate(len);
     }
     Ok((status, body))
 }
@@ -255,7 +318,7 @@ fn lossy(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim();
     if trimmed.len() > 240 {
-        format!("{}…", &trimmed[..240])
+        format!("{}…", trimmed.chars().take(240).collect::<String>())
     } else {
         trimmed.to_string()
     }
@@ -429,6 +492,23 @@ mod tests {
     }
 
     #[test]
+    fn runner_ini_supports_plugins_and_auth_token() {
+        let root = std::env::temp_dir().join(format!("vise-bridge-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        std::fs::write(root.join("plugins/vise.ini"),
+            "[dev_bridge] ; local\nhost = localhost # comment\nport=20345\nenabled=on\nauth_token=\" abc;# \" ; test\ntoken= # blank\n[other]\nport=1").unwrap();
+        std::fs::write(root.join("vise.ini"), "[other]\nport=42").unwrap();
+        let cfg = dev_bridge_settings_from_ini(&root).unwrap();
+        assert_eq!(cfg.host, "localhost");
+        assert_eq!(cfg.port, 20345);
+        assert!(cfg.enabled);
+        assert_eq!(cfg.token.as_deref(), Some("abc;#"));
+        std::fs::write(root.join("vise.ini"), "[dev_bridge]\ntoken=root").unwrap();
+        assert_eq!(dev_bridge_settings_from_ini(&root).unwrap().token.as_deref(), Some("root"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn reads_dev_bridge_token_from_ini() {
         let path = std::env::temp_dir().join(format!("vise-push-ini-{}.ini", std::process::id()));
         std::fs::write(
@@ -445,18 +525,28 @@ mod tests {
     }
 
     #[test]
-    fn perf_parses_json() {
-        let (port, handle) = serve(|_req, line| {
-            if line.starts_with("GET /v1/perf") {
+    fn logs_and_perf_parse_json() {
+        let (port, handle) = serve(|req, line| {
+            if line.starts_with("GET /v1/logs?limit=1024 ") {
+                assert!(req.contains("Authorization: Bearer secret"));
+                http(200, "application/json", br#"{"entries":[{"message":"ready"}]}"#)
+            } else if line.starts_with("GET /v1/perf") {
                 http(200, "application/json", br#"{"ok":true,"frames":3,"scopes":[]}"#)
             } else {
                 http(404, "application/json", b"{}")
             }
         });
-        let value = perf("127.0.0.1", port, None).unwrap();
+        let settings = DevBridgeSettings {
+            host: "127.0.0.1".into(),
+            port,
+            enabled: true,
+            token: Some("secret".into()),
+        };
+        let logs = settings.get_logs(5000).unwrap();
+        assert_eq!(logs["entries"][0]["message"], "ready");
+        let value = settings.get_perf().unwrap();
         assert_eq!(value["frames"], 3);
-        // drain the extra accepts
-        let _ = health("127.0.0.1", port, None);
+        // Drain the two remaining accepts.
         let _ = health("127.0.0.1", port, None);
         let _ = health("127.0.0.1", port, None);
         handle.join().unwrap();

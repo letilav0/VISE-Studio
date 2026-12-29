@@ -1,9 +1,27 @@
 <!doctype html>
-<html lang="en" data-theme="vice-dusk">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
-    <title>VISE Studio v5</title>
+    <title>VISE Studio 0.5.0</title>
     <link rel="stylesheet" href="styles.css" />
+    <style>
+      [data-theme="light"] {
+        color-scheme: light;
+        --bg: #f6f5fa; --bg-chrome: #fff; --bg-panel: #fdfcff;
+        --bg-panel-solid: #fff; --bg-code: #eeedf5; --bg-input: #fff;
+        --fg: #201d32; --fg-2: #403951; --fg-3: #615a73;
+        --line: #201d3226; --line-strong: #201d3255;
+        --accent: #a62160; --accent-hover: #85194b; --accent-ink: white;
+      }
+      #palette-results { max-height: 55vh; overflow: auto }
+      .palette-action { display: flex; width: 100%; padding: 10px; text-align: left }
+      #palette-results [aria-selected="true"] { background: var(--accent-soft); color: var(--accent) }
+      #console-drawer pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 }
+      #repl { display: flex; gap: 8px; margin-bottom: 6px }
+      #repl[hidden] { display: none }
+      #repl textarea { flex: 1; background: var(--bg-input); color: var(--fg); font: inherit }
+      .console-head [aria-pressed="true"] { color: var(--accent) }
+    </style>
   </head>
   <body>
     <div id="app">
@@ -15,8 +33,8 @@
           >Runner
           <select id="runner" aria-label="Active Runner"></select></label
         ><span class="top-spacer"></span
-        ><span id="bridge" class="pill">DevBridge &middot; Offline</span
-        ><button id="theme" aria-pressed="false">Midnight</button>
+        ><button id="bridge" class="pill" title="Check DevBridge">DevBridge &middot; Checking...</button
+        ><button id="theme" aria-pressed="false">Light mode</button>
       </header>
       <div id="workspace">
         <nav id="rail" aria-label="Workspace">
@@ -26,13 +44,18 @@
             <button id="runner-mods">View Runner Mods</button
             ><button id="commands">Search commands <kbd>Ctrl K</kbd></button>
             <p>
-              GTA VI MOD STUDIO &middot; v5<br /><span
+              GTA VI MOD STUDIO &middot; 0.5.0<br /><span
                 >Read. Create. Make it yours.</span
               >
             </p>
           </div>
         </nav>
-        <main id="stage"></main>
+        <main id="stage" aria-busy="true"><div class="view home" data-view="home">
+            <div class="home-content">
+              <h1>Loading game data...</h1>
+              <p class="home-status">Finding runners, archives and texture pools.</p>
+            </div>
+          </div></main>
         <aside
           id="inspector"
           class="pane-scroll"
@@ -41,10 +64,27 @@
         ></aside>
       </div>
       <footer id="statusbar">
-        <span id="status-text">Starting VISE Studio…</span
+        <span id="status-text">Starting VISE Studio...</span
         ><button id="console-toggle">Console</button>
       </footer>
-      <div id="console" class="pane-scroll" hidden></div>
+      <div id="console" class="pane-scroll" hidden>
+        <section id="console-drawer" aria-label="DevBridge Companion">
+          <div class="console-head">
+            <button data-panel="studio">Studio Log</button>
+            <button data-panel="logs">Game Logs</button>
+            <button data-panel="perf">Perf</button>
+            <button data-panel="eval">Luau REPL</button>
+            <button id="bridge-reload">Reload Scripts</button>
+            <button id="console-close" aria-label="Close console">Close</button>
+          </div>
+          <pre id="console-log"></pre>
+          <form id="repl" hidden>
+            <textarea id="repl-code" rows="2" aria-label="Luau code" placeholder="return 1 + 1"></textarea>
+            <button class="accent">Run</button>
+          </form>
+          <pre id="bridge-output" hidden></pre>
+        </section>
+      </div>
       <div id="palette" hidden>
         <div class="palette-box">
           <input

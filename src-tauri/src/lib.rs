@@ -15,6 +15,10 @@ pub fn run() {
     let studio = state::StudioState::new();
     let _retained = studio.retained();
     tauri::Builder::default()
+        .setup(|app| {
+            let _ = commands::APP_HANDLE.set(app.handle().clone());
+            Ok(())
+        })
         .manage(studio)
         .manage(state::TtpfCache::new())
         .invoke_handler(tauri::generate_handler![
@@ -34,8 +38,12 @@ pub fn run() {
             commands::export_mesh_glb,
             commands::reveal_in_explorer,
             commands::hash_lookup,
-            commands::devbridge_ping,
-            commands::devbridge_reload,
+            commands::bridge_ipc::devbridge_ping,
+            commands::studio_select_runner_folder,
+            commands::studio_devbridge_logs,
+            commands::studio_devbridge_perf,
+            commands::studio_devbridge_eval,
+            commands::bridge_ipc::devbridge_reload,
             commands::set_game_folder,
             v3::studio_rpf_tree,
             v3::studio_extract_rpf_entry,
@@ -107,7 +115,7 @@ mod tests {
 
     #[test]
     fn version_string() {
-        assert_eq!(APP_VERSION, "0.1.0");
+        assert_eq!(APP_VERSION, "0.5.0");
         assert_eq!(GAME_BUILD, "1.0.2.1");
         assert_eq!(APP_NAME, "VISE Studio");
     }

@@ -12,7 +12,7 @@ use vise_project::StudioProject;
 use vise_studio_api::{SceneNodeDto, StudioProjectDto};
 
 pub const APP_NAME: &str = "VISE Studio";
-pub const APP_VERSION: &str = "0.1.0";
+pub const APP_VERSION: &str = "0.5.0";
 pub const GAME_BUILD: &str = "1.0.2.1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,11 +34,14 @@ impl Default for DevBridgeConfig {
 }
 
 /// Cached RDS5 pools. Keyed by canonical absolute path.
-pub struct TtpfCache(pub Mutex<HashMap<String, vise_ttpf::TtpfPool>>);
+pub struct TtpfCache(
+    pub Mutex<HashMap<String, vise_ttpf::TtpfPool>>,
+    pub Mutex<HashMap<String, Vec<String>>>,
+);
 
 impl TtpfCache {
     pub fn new() -> Self {
-        Self(Mutex::new(HashMap::new()))
+        Self(Mutex::new(HashMap::new()), Mutex::new(HashMap::new()))
     }
 }
 
@@ -87,7 +90,7 @@ impl StudioState {
             }),
             scene: Mutex::new(demo_scene()),
             runner: Mutex::new(None),
-            bridge: Mutex::new(DevBridgeConfig::default()),
+            bridge: Mutex::new(crate::commands::fallback_bridge()),
             blender_sha: Mutex::new(None),
             names: Mutex::new(names),
             game_override: Mutex::new(None),

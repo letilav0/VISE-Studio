@@ -11,10 +11,10 @@ use std::path::{Component, Path, PathBuf};
 use vise_studio_api::{RunnerInstallDto, StudioError, StudioResult};
 
 const GAME_EXES: &[&str] = &[
-    "gta5.exe",
-    "playgtav.exe",
-    "gtav.exe",
-    "gtavlauncher.exe",
+    "gta6.exe",
+    "gtavi.exe",
+    "playgtavi.exe",
+    "gtavilauncher.exe",
 ];
 
 /// Scan well-known launcher layouts plus `VISE_PUSH_SCAN_DIRS` (`;`-separated).
@@ -348,7 +348,9 @@ pub fn inspect_runner_dir(dir: &Path) -> StudioResult<RunnerInstallDto> {
     }
 
     let names = list_marker_names(dir)?;
-    let identity = classify_names(&names);
+    let identity = classify_names(&names).or_else(|| {
+        dir.join("plugins/vise.ini").is_file().then(|| ("custom".into(), "unknown".into()))
+    });
     let game = names.iter().any(|n| GAME_EXES.iter().any(|g| n == g));
     if game && identity.is_none() {
         return Err(StudioError::safety_refusal(
@@ -644,7 +646,7 @@ mod tests {
 
         let game = root.join("game");
         fs::create_dir_all(&game).unwrap();
-        touch(&game.join("GTA5.exe"));
+        touch(&game.join("GTA6.exe"));
         touch(&game.join("update").join("update.rpf"));
         let err = inspect_runner_dir(&game).unwrap_err();
         assert_eq!(err.kind, vise_studio_api::StudioErrorKind::SafetyRefusal);
