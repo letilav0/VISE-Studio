@@ -608,6 +608,20 @@ export function v5Fixture(command, a, stage, mesh) {
           lua(a.bones) +
           "\nreturn bones",
       );
+    case "studio_stage_custom_weapon":
+      return stage("addon", "Custom weapon", `weapons/${a.name || a.id || "custom_weapon"}.json`, a.glbPath || "Weapon wizard");
+    case "studio_stage_timecycle_preset":
+      return stage("addon", "Timecycle preset", `presets/${a.name || a.id || "timecycle"}.json`, "Timecycle wizard");
+    case "studio_stage_modshop_kit":
+      return stage("addon", "Modshop kit", `modshop/${a.name || a.model || "custom_kit"}.json`, "Modshop wizard");
+    case "studio_stage_body_prop_script":
+      return stage("script", "Body prop script", `scripts/${a.name || a.id || "body_prop"}.luau`, "Body prop wizard");
+    case "studio_stage_dgtex_add":
+      return stage("texture", "Add DGTEX", a.target || `textures/${a.name || "custom_texture"}.dgtex`, a.pngPath || "Texture wizard");
+    case "studio_stage_ztd_texture_replace":
+      return stage("texture", "Dictionary texture replacement", `${(a.archiveChain || []).join("/")}#${a.entryIndex ?? 0}:${a.textureIndex ?? 0}`, a.pngPath || "Texture dictionary");
+    case "studio_stage_placement_edit":
+      return stage("meta", "Placement edit", `${(a.archiveChain || []).join("/")}#${a.entryIndex ?? 0}`, "Placement editor");
     default:
       return undefined;
   }

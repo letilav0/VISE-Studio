@@ -18,6 +18,9 @@ export function icon(kind = "other") {
     archive: "M4 3h16v18H4z M10 3v3h4v3h-4v3h4v3h-4v3",
     texture: "M3 3h18v18H3z M3 16l5-6 4 5 3-3 6 8 M15 7h.01",
     model: "m12 2 10 5v10l-10 5-10-5V7z M2 7l10 5 10-5 M12 12v10",
+    anim: "M3 5h18v14H3z M7 5v14 M17 5v14 M3 12h4 M17 12h4 M10 9l4 3-4 3z",
+    staged: "M3 8h18v13H3z M2 3h20v5H2z M10 12h4",
+    addons: "m9 4 1.7 5.3L16 11l-5.3 1.7L9 18l-1.7-5.3L2 11l5.3-1.7L9 4z M18 3v6 M15 6h6 M19 14v6 M16 17h6",
     meta: "m8 7-5 5 5 5 M16 7l5 5-5 5 M14 4l-4 16",
     other: "M5 2h9l5 5v15H5z M14 2v6h5 M8 13h8 M8 17h6",
   };

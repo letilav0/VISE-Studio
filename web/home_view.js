@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { el, button, icon, scope, viewRoot } from "./ui.js";
+import { el, button, icon, scope, viewRoot, basename } from "./ui.js";
 export function mount(ctx) {
   const root = viewRoot("home"),
     life = scope(root),
@@ -43,9 +43,9 @@ export function mount(ctx) {
       ],
     ],
     [
-      "meta",
+      "anim",
       "Animations",
-      "Inspect & compile add-on MoVE v19 .mrf graphs, animate 3D FK keyframe .zcd clips (non-replacing), and export Luau.",
+      "Edit MoVE v19 graphs, create FK keyframes for .zcd add-ons, and export Luau.",
       "Open Animations",
       () => route("animations"),
     ],
@@ -64,9 +64,16 @@ export function mount(ctx) {
       () => route("archives"),
     ],
     [
-      "folder",
+      "addons",
+      "Add-ons",
+      "Build custom assets and presets with guided workflows.",
+      "Add-on Wizards",
+      () => ctx.go("addons"),
+    ],
+    [
+      "staged",
       "Staged Mod",
-      "Review vehicle parts, models, textures, config edits, and animation scripts. Install, push live, or export your mod.",
+      "Review staged edits, install to your Runner, or export a mod ZIP.",
       "Open Staged Mod",
       () => route("staged"),
     ],
@@ -77,7 +84,7 @@ export function mount(ctx) {
     const actions = el("div", "card-actions");
     actions.append(button(label, fn, "accent"));
     for (const [eLabel, eFn] of extra) actions.append(button(eLabel, eFn));
-    if (kind === "folder")
+    if (kind === "staged")
       actions.append(
         button("Open .glb / .obj", () => ctx.run(ctx.pickModel)),
         button("View Runner Mods", () =>
@@ -103,10 +110,12 @@ export function mount(ctx) {
     else ctx.run(ctx.pickFolder);
   }
   pools.append(el("div", "eyebrow", "QUICK TEXTURE POOLS"));
-  for (const p of (b.ttpfPools || []).slice(0, 4))
+  for (const p of (b.ttpfPools || []).slice(0, 4)) {
+    const category = p.category === "ui" ? "UI" :
+      (p.category || "Game").replace(/\b\w/g, (letter) => letter.toUpperCase());
     pools.append(
       button(
-        `${p.category === "ui" ? "UI" : p.category === "props" ? "Prop" : p.category} Textures \u00b7 ${(p.textureCount || 0).toLocaleString()}`,
+        `${category} Textures · ${p.name || basename(p.path)} · ${(p.textureCount || 0).toLocaleString()}`,
         () =>
           unlocked
             ? ctx.show("textures", { pool: p })
@@ -114,6 +123,7 @@ export function mount(ctx) {
         "jump-link",
       ),
     );
+  }
   jumps.append(models, pools);
   content.append(jumps);
   ctx.stage.append(root);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { invoke, preview } from "./ipc.js";
-import { el, button, icon } from "./ui.js";
+import { el, button, icon, scope, viewRoot } from "./ui.js";
 import { mount as home } from "./home_view.js";
 import { mount as vehicles } from "./vehicles_view.js";
 import { mount as animations } from "./anim_view.js";
@@ -28,11 +28,39 @@ let current,
 const destinations = [
   ["home", "Home", "folder"],
   ["models", "Models", "model"],
-  ["animations", "Animations", "meta"],
+  ["animations", "Animations", "anim"],
   ["textures", "Textures", "texture"],
   ["archives", "Archives", "archive"],
-  ["staged", "Staged Mod", "meta"],
+  ["addons", "Add-ons", "addons"],
+  ["staged", "Staged Mod", "staged"],
 ];
+function addons(ctx, options) {
+  const stage = viewRoot("addons"),
+    life = scope(stage);
+  ctx.stage.append(stage);
+  stage.append(el("div", "empty", "Loading Add-ons…"));
+  let child;
+  life.add(() => child?.dispose?.());
+  life.ready = ctx.run(async () => {
+    let module;
+    try {
+      module = await import("./addons_view.js");
+    } catch {
+      if (life.alive) {
+        stage.replaceChildren(
+          el("div", "empty", "The Add-ons workspace is unavailable in this build."),
+        );
+      }
+      return;
+    }
+    if (!life.alive) return;
+    stage.replaceChildren();
+    child = await module.mount(stage, { ...ctx, stage }, options);
+    if (!life.alive) child?.dispose?.();
+    else await child?.ready;
+  });
+  return life;
+}
 function log(message) {
   const line = String(message?.message || message);
   $("#status-text").textContent = line;
@@ -184,6 +212,7 @@ async function show(view = "home", options = {}) {
     toast,
     inspect,
     show,
+    go: show,
     runner,
     refreshStaged,
     pickModel,
@@ -193,7 +222,7 @@ async function show(view = "home", options = {}) {
     updateCounts: () => nav(),
   };
   const life = (
-    { home, vehicles, models, animations, textures, archives, staged }[view] ||
+    { home, vehicles, models, animations, textures, archives, addons, staged }[view] ||
     home
   )(ctx, options);
   current = life;

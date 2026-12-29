@@ -46,12 +46,17 @@ export function mount(ctx, options = {}) {
   const inspector = document.querySelector("#inspector");
   const modes = el("div", "anim-modes"),
     graphLayout = el("div", "anim-graph-layout"),
-    poseHost = el("section", "fk-studio");
+    poseHost = el("section", "fk-studio"),
+    poseLayout = el("div", "fk-layout");
   graphLayout.append(rail, center);
   root.append(modes, graphLayout, poseHost);
   poseHost.hidden = true;
   let mode = "graph";
   const pose = mountPose(ctx, poseHost, inspector, life);
+  const poseToolbar = poseHost.querySelector(".anim-toolbar");
+  poseToolbar.classList.replace("anim-toolbar", "fk-toolbar");
+  poseLayout.append(...poseHost.children);
+  poseHost.append(poseToolbar, poseLayout);
   for (const [id, label] of [
     ["graph", "State Machine (MoVE v19)"],
     ["pose", "3D FK Pose Studio"],
@@ -129,8 +134,12 @@ export function mount(ctx, options = {}) {
       duration: 1.5,
     };
   }
-  function setGraph(g) {
+  function setGraph(g, preset = false) {
     graph = structuredClone(g);
+    if (preset && graph.states.length) {
+      const left = Math.min(...graph.states.map((s) => s.x));
+      for (const s of graph.states) s.x = left + Math.round((s.x - left) * 1.45);
+    }
     selection = null;
     active = graph.defaultState || graph.states[0]?.id || "";
     elapsed = 0;
@@ -140,15 +149,15 @@ export function mount(ctx, options = {}) {
     pan = [0, 0];
     zoom = 1;
     draw();
-    frameGraph();
     inspect();
+    frameGraph();
   }
   function addState() {
     let n = graph.states.length + 1;
     while (graph.states.some((s) => s.id === "state_" + n)) n++;
     const s = stateTemplate(
       "state_" + n,
-      80 + ((n - 1) % 3) * 230,
+      80 + ((n - 1) % 3) * 370,
       90 + Math.floor((n - 1) / 3) * 140,
     );
     graph.states.push(s);
@@ -216,25 +225,30 @@ export function mount(ctx, options = {}) {
   toolbar.append(
     add,
     importBtn,
-    el("span", "anim-sep"),
     exportMrfBtn,
     stageAddonBtn,
-    el("span", "anim-sep"),
     simulate,
-    liveBtn,
-    el("span", "anim-sep"),
     button("Export Luau", safe(exportGraph)),
     button("Stage into Mod", safe(stageGraph)),
-    button("Frame Graph", frameGraph),
   );
-  const connection = el("span", "pill", "DevBridge · Offline"),
-    progress = el("progress");
+  const progress = el("progress"),
+    zoomLabel = el("label", "graph-zoom", "Zoom"),
+    zoomInput = el("input");
+  zoomInput.type = "range";
+  zoomInput.min = "0.2";
+  zoomInput.max = "2";
+  zoomInput.step = "0.01";
+  zoomInput.title = "Zoom the state machine graph";
+  zoomInput.oninput = () => zoomAt(Number(zoomInput.value), stage.clientWidth / 2, stage.clientHeight / 2);
+  zoomLabel.append(zoomInput);
   progress.max = 1;
   progress.value = 0;
   status.append(
-    connection,
-    el("span", "muted", "Drag states or ports · Wheel to zoom"),
+    el("span", "muted", "Drag states or ports"),
     progress,
+    liveBtn,
+    button("Frame Graph", frameGraph),
+    zoomLabel,
   );
   for (const label of ["Game Anims", "Signals", "Presets"]) {
     const b = button(label, () => {
@@ -273,6 +287,12 @@ export function mount(ctx, options = {}) {
   }
   function transform() {
     world.style.transform = `translate(${pan[0]}px,${pan[1]}px) scale(${zoom})`;
+    zoomInput.value = zoom;
+  }
+  function zoomAt(next, x, y) {
+    pan = [x - ((x - pan[0]) * next) / zoom, y - ((y - pan[1]) * next) / zoom];
+    zoom = next;
+    transform();
   }
   function edgeSummary(t) {
     const parts = [];
@@ -334,13 +354,13 @@ export function mount(ctx, options = {}) {
         const dx = Math.max(55, Math.min(130, Math.abs(tx - x) * 0.45));
         d = `M ${x} ${y} C ${x + dx} ${y},${tx - dx} ${ty},${tx} ${ty}`;
         midX = (x + tx) * 0.5;
-        midY = (y + ty) * 0.5 - 12;
+        midY = (y + ty) * 0.5 - 18;
       } else {
         // Cycle / back-edge: arc smoothly below the nodes instead of cutting across cards.
         const loopY = Math.max(a.y, b.y) + 138 + dupIdx * 24;
         d = `M ${x} ${y} C ${x + 56} ${loopY},${tx - 56} ${loopY},${tx} ${ty}`;
         midX = (x + tx) * 0.5;
-        midY = loopY - 8;
+        midY = loopY - 10;
       }
       path.setAttribute("d", d);
       path.setAttribute(
@@ -371,6 +391,13 @@ export function mount(ctx, options = {}) {
         label.textContent = summary;
         label.onclick = path.onclick;
         edgeLabels.append(label);
+        const box = label.getBBox();
+        const obstacles = [...graph.states, ...(a.id ? [] : [a])].filter((s) =>
+          box.x < s.x + 212 && box.x + box.width > s.x - 8);
+        if (obstacles.some((s) => box.y < s.y + 102 && box.y + box.height > s.y - 6)) {
+          midY = Math.min(...obstacles.map((s) => s.y)) - 10 - dupIdx * 14;
+          label.setAttribute("y", String(midY));
+        }
       }
     }
   }
@@ -555,17 +582,12 @@ export function mount(ctx, options = {}) {
         x = e.clientX - r.left,
         y = e.clientY - r.top,
         next = Math.max(0.2, Math.min(2, zoom * Math.exp(-e.deltaY * 0.001)));
-      pan = [
-        x - ((x - pan[0]) * next) / zoom,
-        y - ((y - pan[1]) * next) / zoom,
-      ];
-      zoom = next;
-      transform();
+      zoomAt(next, x, y);
     },
     { passive: false },
   );
   function field(host, obj, key, label, type = "text", choices = null) {
-    const row = el("label", "anim-field"),
+    const row = el("label", type === "checkbox" ? "anim-field check-row" : "anim-field"),
       input = el(
         choices ? "select" : type === "textarea" ? "textarea" : "input",
       );
@@ -590,7 +612,9 @@ export function mount(ctx, options = {}) {
             : input.value;
       draw();
     };
-    row.append(el("span", "", label), input);
+    const caption = el("span", "", label);
+    if (type === "checkbox") row.append(input, caption);
+    else row.append(caption, input);
     host.append(row);
     return input;
   }
@@ -875,7 +899,7 @@ export function mount(ctx, options = {}) {
               : g.name === "locomotion"
                 ? "Locomotion"
                 : g.name,
-            () => setGraph(g),
+            () => setGraph(g, true),
             "model-row",
           ),
         );
@@ -1303,9 +1327,6 @@ export function mount(ctx, options = {}) {
         bridge.textContent = "DevBridge · " + (data.reachable ? "Live" : "Offline");
         bridge.dataset.connected = String(!!data.reachable);
       }
-      connection.textContent =
-        "DevBridge · " + (data.reachable ? "Connected" : "Offline");
-      connection.dataset.connected = String(!!data.reachable);
       if (live && data.reachable) {
         const result = data.result?.result || data.result || data;
         for (const [name, signal] of Object.entries(result.signals || {})) {
@@ -1355,7 +1376,7 @@ export function mount(ctx, options = {}) {
     ]);
     if (!life.alive) return;
     presets = data;
-    if (presets.length) setGraph(presets[0]);
+    if (presets.length) setGraph(presets[0], true);
     else {
       draw();
       inspect();

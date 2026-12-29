@@ -23,10 +23,9 @@ export function mount(ctx, options = {}) {
     namedToggle.append(o);
   }
   namedToggle.hidden = true;
-  head.append(namedToggle);
   namedToggle.onchange = () => {
     offset = 0;
-    selected = null;
+    clearSelection();
     life.ready = load();
   };
   let child,
@@ -42,6 +41,7 @@ export function mount(ctx, options = {}) {
   head.append(
     el("div", "eyebrow", "3D MODELS"),
     el("h2", "", "Model catalog"),
+    namedToggle,
     search,
     pills,
     (() => {
@@ -69,7 +69,7 @@ export function mount(ctx, options = {}) {
       category = key;
       namedToggle.hidden = !["weapons", "peds"].includes(category);
       offset = 0;
-      selected = null;
+      clearSelection();
       pills
         .querySelectorAll("button")
         .forEach((n) => n.classList.toggle("active", n === b));
@@ -83,6 +83,14 @@ export function mount(ctx, options = {}) {
   rail.append(head, list, pager);
   root.append(rail, viewport);
   ctx.stage.append(root);
+  function clearSelection() {
+    ++loadSeq;
+    selected = null;
+    child?.dispose();
+    child = null;
+    viewport.replaceChildren();
+    ctx.inspect(null);
+  }
   async function exportModel() {
     const r = await ctx.invoke(
       selected.external ? "export_mesh_glb" : "studio_export_rpf_model_glb",
@@ -147,9 +155,6 @@ export function mount(ctx, options = {}) {
       ...ctx,
       stage: viewport,
       asset,
-      pickModel: ctx.pickModel,
-      exportModel,
-      replaceModel,
       loadDetail: () => detailPromise,
       loadTexture: (key) =>
         ctx.invoke("studio_load_model_texture_vimg1", {
@@ -199,7 +204,6 @@ export function mount(ctx, options = {}) {
         );
       }
       await meshReady;
-      loading.remove();
       if (!life.alive || id !== loadSeq || m.external) return;
       const d = await detailPromise,
         rendererLife = child;
@@ -277,14 +281,10 @@ export function mount(ctx, options = {}) {
                 if (!life.alive || id !== loadSeq) return;
                 rendererLife.replaceTexture(part.index, image);
                 pngPath = path;
-                status.textContent =
-                  "Live preview applied. Enter the target pool and key to stage.";
                 targets.hidden = false;
-                if (
-                  pool.value.trim() &&
-                  /^(?:0x)?[a-f0-9]{16}$/i.test(key.value.trim())
-                )
-                  stage.click();
+                status.textContent = pool.value && key.value
+                  ? "Live preview applied. Stage when ready."
+                  : "Live preview applied. Enter the target pool and key to stage.";
               }),
             ),
             status,
@@ -299,16 +299,27 @@ export function mount(ctx, options = {}) {
         inspector.querySelector(".inspector-facts"),
       );
     } catch (e) {
-      loading.remove();
       if (life.alive && id === loadSeq) ctx.toast(String(e.message || e));
+    } finally {
+      loading.remove();
     }
   }
+  function updateCategoryCounts(counts) {
+    if (counts) ctx.state.modelCategoryCounts = counts;
+    for (const pill of pills.querySelectorAll("button")) {
+      const c = pill.dataset.category,
+        count = ctx.state.modelCategoryCounts?.[c];
+      pill.textContent = c[0].toUpperCase() + c.slice(1) +
+        (count == null ? "" : " " + count.toLocaleString("en-US"));
+    }
+  }
+  updateCategoryCounts();
   async function load() {
     const id = ++seq;
     try {
       const named =
         ["weapons", "peds"].includes(category) && namedToggle.value === "named";
-      const page = await ctx.invoke(
+      const pageRequest = ctx.invoke(
         named ? "studio_list_named_entities" : "studio_index_models",
         {
           category,
@@ -323,15 +334,13 @@ export function mount(ctx, options = {}) {
               }),
         },
       );
+      const countsRequest = named && !ctx.state.modelCategoryCounts
+        ? ctx.invoke("studio_index_models", { category: "all", offset: 0, limit: 1 })
+            .then((page) => page.categoryCounts, () => null)
+        : null;
+      const [page, initialCounts] = await Promise.all([pageRequest, countsRequest]);
       if (!life.alive || id !== seq) return;
-      for (const pill of pills.querySelectorAll("button")) {
-        const c = pill.dataset.category,
-          count = page.categoryCounts?.[c];
-        pill.textContent =
-          c[0].toUpperCase() +
-          c.slice(1) +
-          (count == null ? "" : " " + count.toLocaleString("en-US"));
-      }
+      updateCategoryCounts(page.categoryCounts ?? initialCounts);
       total = page.total;
       if (category === "all") ctx.state.modelCount = total;
       ctx.updateCounts();
@@ -353,6 +362,8 @@ export function mount(ctx, options = {}) {
         );
         row.disabled = m.foundInGame === false;
         row.dataset.key = JSON.stringify([m.archiveChain, m.entryIndex]);
+        row.classList.toggle("selected", !!selected && !selected.external &&
+          row.dataset.key === JSON.stringify([selected.archiveChain, selected.entryIndex]));
         row.append(
           el("strong", "", m.displayName || m.name),
           el(
@@ -385,9 +396,6 @@ export function mount(ctx, options = {}) {
         ),
         next,
       );
-      const first =
-        options.model || page.items.find((m) => m.foundInGame !== false);
-      if (!selected && first) await select(first);
       if (!page.items.length) {
         list.append(
           el(
@@ -397,8 +405,10 @@ export function mount(ctx, options = {}) {
           ),
         );
       }
+      const first = page.items.find((m) => m.foundInGame !== false);
+      if (!selected && first) await select(first);
     } catch (e) {
-      if (life.alive) {
+      if (life.alive && id === seq) {
         list.replaceChildren(el("p", "empty-catalog", String(e.message || e)));
       }
     }

@@ -1,56 +1,47 @@
 # VISE Studio
 
-Desktop IDE for VISE loose assets. Tauri v2 shell, thirteen Rust workers, and a Vice Dusk WebGL2 frontend. Build pin **1.0.2.1**. App version **0.1.0**. Identifier `website.vise.studio`.
+VISE Studio **0.5.0** is a Tauri v2 desktop workbench for GTA VI build **1.0.2.1**. Select the game folder to index RPF9 archives and texture pools. Use the Runner selector in the top bar to choose the VISE installation that receives staged packages and DevBridge commands.
 
-## What it does
+## Workspaces
 
-- Explorer with RAGE and loose chips, support badges, and conflict status from the runner tree.
-- Calibration props (`cube`, `pillar`, `vehicle_proxy`) as `VMESH1`, plus `.obj`, `.glb`, and drawable bounds.
-- BC1 / BC3 / BC5 / BC7 `.dgtex` encode and `VIMG1` decode. `.ttpf` is inspected.
-- PSIN, RBF0, `.zmap`, `.ztyp`, `.zbn`, RSC8, and RPF9 prefix carve (no TOC keys).
-- `.vpatch.json` (`vise.xml_patch.v1`) from two meta trees.
-- Timecycle and weapon tuning JSON, then `vise.mod.json` inside a stored ZIP.
-- Live push of loose files only. `.rpf` and `skipped_loaded` are refused.
-- DevBridge health, reload, eval, perf, and screenshot on `127.0.0.1:19660`.
-- JOAAT-32, FNV-64, Murmur3-64, and the name dictionary.
-
-## Layout
-
-| Path | Role |
+| Workspace | What you can do |
 | --- | --- |
-| `crates/vise-*` | Workers. Shared DTOs live in `vise-studio-api`. |
-| `src-tauri/` | Tauri v2 app. Commands in `src/commands.rs`. |
-| `web/` | Frontend modules plus `index.html` / `app.js`. |
-| `blender/vise_studio_bridge.py` | Writes `vise.bridge.json` next to an exported GLB. |
+| Home | Open a workspace, jump to a featured model or a texture pool, or open a local `.glb` or `.obj`. |
+| Models | Browse named weapons and peds or raw drawables. Inspect materials and bones, preview PNG texture replacements, export GLB, and stage model replacements. |
+| Vehicles | Find vehicles by name and class, preview attached parts and bone sockets, edit linked configs, and fit a replacement mesh against its donor with Ghost-Fit. Open this workbench from Home, Models, or the command palette. |
+| Animations | Explore MoVE v19 state machines and ZCD clips, simulate transitions, and author keyframed poses in the 3D FK Pose Studio. Export Luau or stage non-replacing `.mrf` and `.zcd` add-ons. |
+| Textures | Browse `.ttpf` pools by key or DXGI format, inspect mip levels and channels, export PNGs, and stage DGTEX replacements. |
+| Archives | Drill into nested RPF9 archives, open texture dictionaries, edit supported game configs in Visual Editor or XML / Meta, inspect files in Hex, or view spatial placements on a map. |
+| Add-ons | Open the Add-on Wizards when the build includes the Add-ons workspace module. Builds without the module show an availability notice. |
+| Staged Mod | Review or remove staged edits, install to the selected Runner, export a mod ZIP, or inspect installed Runner mods. |
 
-`poll_blender_bridge` reads that sidecar and skips it when the sha256 has not changed.
+## Packaging and DevBridge
 
-The window is 1600×900 (minimum 1100×680). `frontendDist` is `../web`. Icons match the VISE Manager Tauri set. If `window.__TAURI__` is missing, `app.js` stays on a browser preview with the calibration viewport.
+**Install & Push Live** writes a VISE package to `<runner>/packages/<id>/` with its generated `vise.mod.json` manifest and staged assets or scripts. When DevBridge is live, Studio also requests a script reload. **Export Mod ZIP** writes the same package layout under `<id>/` in a ZIP. Use **View Runner Mods** to inspect the selected installation's packages and loose mod folders.
 
-## Shortcuts
+The top-bar **DevBridge** button checks the selected Runner's connection. The default endpoint is `127.0.0.1:19660`. Open **Console** for Studio Log, Game Logs, performance metrics, the Luau REPL, and Reload Scripts.
 
-| Keys | Action |
+## Shortcuts and viewport controls
+
+| Input | Action |
 | --- | --- |
-| Ctrl+K | Command palette |
-| Ctrl+1 … Ctrl+5 and 1 … 5 | Mode |
-| Ctrl+Enter | Push Live |
-| Ctrl+Z / Ctrl+Y | Undo / redo |
-| F | Frame selection |
-| W / E / R | Translate / rotate / scale |
-| F5 | DevBridge poll |
+| Ctrl+K | Open or close the command palette. Use the arrow keys to select a result, Enter to run it, or Esc to dismiss. |
+| F in the focused model viewport | Frame the model or isolated part. |
+| Left drag, right drag or Shift+drag, wheel | Orbit, pan, and zoom in the model viewport. |
+| Delete or Backspace in the MoVE graph | Delete the current graph selection. |
 
-## Build and test
+## Build and preview
+
+The desktop window defaults to 1440×860 with a 1280×720 minimum. The Tauri build copies the frontend from `web/` into its embedded assets directory. Serve `web/` over HTTP and open `/?demo=1` to use synthetic browser fixtures. Preview actions simulate staging and packaging.
 
 ```powershell
-node --check tools/vise-studio/web/app.js
-$env:CARGO_TARGET_DIR = "D:\Temp\vise-studio-target"
+$env:CHROME_PATH = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+node tools/vise-studio/web/boot-smoke.mjs
+$env:CARGO_TARGET_DIR = 'D:\Temp\vise-studio-target'
 cargo test --manifest-path tools/vise-studio/Cargo.toml --workspace
 cargo build --manifest-path tools/vise-studio/Cargo.toml -p vise-studio --release
-D:\Temp\vise-studio-target\release\VISE-Studio.exe --version
-D:\Temp\vise-studio-target\release\VISE-Studio.exe --self-test
-python scripts/check-repo-integrity.py
+& "$env:CARGO_TARGET_DIR\release\VISE-Studio.exe" --version
+& "$env:CARGO_TARGET_DIR\release\VISE-Studio.exe" --self-test
 ```
 
-`--version` prints `VISE Studio 0.1.0`. `--self-test` checks the calibration mesh, a BC7 `.dgtex` → `VIMG1` roundtrip, PSIN / `.vpatch`, an RPF9 carve, an RSC8 roundtrip, and a `vise.mod.json` ZIP. It exits 0.
-
-Do not put secrets or RPF TOC keys in this tree. The carver only reports magics.
+The browser smoke suite captures screenshots at 1280×720 and 1600×900 under `web/artifacts/`. The desktop self-test exercises native worker round trips without starting the GUI.

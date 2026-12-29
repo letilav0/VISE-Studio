@@ -1,5 +1,5 @@
-import { v5Fixture, partFixture } from "./preview_v5.js";
 // SPDX-License-Identifier: MIT. Browser-only synthetic fixtures; no game assets or file writes.
+import { v5Fixture, partFixture } from "./preview_v5.js";
 const root = "F:\\gta6\\Preview";
 let enabled = new URLSearchParams(location.search).get("demo") === "1";
 let staged = [];
@@ -16,20 +16,21 @@ const texture = (i) => ({
   keyHex: "0x" + (0x7186c9c800000000n + BigInt(i) * 7919n).toString(16),
   width: 512 >> (i % 3),
   height: 256 >> (i % 3),
-  mipCount: 9 - (i % 3),
+  mipCount: 10 - (i % 3),
   formatName: formats[i % formats.length],
-  dxgiFormat: 98,
+  dxgiFormat: [98, 99, 71, 77, 83][i % formats.length],
   byteSize: 131072,
 });
-function image(args) {
-  const mip = args.mipLevel || 0;
-  const dim = Math.min(args.maxDim || 512, 512 >> mip);
-  const h = Math.max(1, dim >> 1),
-    fmt = new TextEncoder().encode("BC7_UNORM · synthetic preview");
+function image(args, entry = texture(0)) {
+  const mip = Math.min(entry.mipCount - 1, Math.max(0, args.mipLevel || 0));
+  const width = Math.max(1, entry.width >> mip);
+  const dim = Math.min(args.maxDim || width, width);
+  const h = Math.max(1, Math.round(Math.max(1, entry.height >> mip) * dim / width)),
+    fmt = new TextEncoder().encode(entry.formatName);
   const out = new Uint8Array(28 + fmt.length + dim * h * 4),
     d = new DataView(out.buffer);
   out.set(new TextEncoder().encode("VIMG"));
-  [1, dim, h, mip, 9, fmt.length].forEach((v, i) =>
+  [1, dim, h, mip, entry.mipCount, fmt.length].forEach((v, i) =>
     d.setUint32(4 + i * 4, v, true),
   );
   out.set(fmt, 28);
@@ -102,6 +103,7 @@ export const carParts = [
     shader: "vehicle_paint1",
     textureName: "comet_checker",
     textureHash: "0x1234abcd5678ef01",
+    poolPath: "data/ttdb_vehicles.ttpf",
     hasResolvedTexture: true,
     vertexCount: 24,
     triangleCount: 12,
@@ -112,6 +114,7 @@ export const carParts = [
     shader: "vehicle_glass",
     textureName: "comet_stripe",
     textureHash: "0x1234abcd5678ef02",
+    poolPath: "data/ttdb_vehicles.ttpf",
     hasResolvedTexture: true,
     vertexCount: 24,
     triangleCount: 12,
@@ -353,9 +356,10 @@ function stage(kind, title, target, source) {
   staged.push(item);
   return item;
 }
+const poolSize = (path) => pools.find((pool) => pool.path === path)?.textureCount ?? 10013;
 export async function demoInvoke(command, args = {}) {
   previewCalls.push({ command, args });
-  const v5 = v5Fixture(command, args, stage, fixtureMesh, fixtureMesh);
+  const v5 = v5Fixture(command, args, stage, fixtureMesh);
   if (v5 !== undefined) return v5;
   switch (command) {
     case "studio_bootstrap":
@@ -366,6 +370,11 @@ export async function demoInvoke(command, args = {}) {
     case "set_game_folder":
       enabled = true;
       return bootstrap();
+    case "studio_select_runner_folder": {
+      const runner = args.path ? runners.find((r) => r.path === args.path) : runners[0];
+      if (!runner) throw Error("Unknown preview runner folder: " + args.path);
+      return { ...runner, gameDir: enabled ? root : null, modsDir: runner.path + "/mods" };
+    }
     case "pick_file":
       return "C:/Preview/replacement." + (args.extensions?.[0] || "glb");
     case "studio_index_models": {
@@ -415,7 +424,7 @@ export async function demoInvoke(command, args = {}) {
         vertexCount: 144,
         triangleCount: 72,
         boneCount: 5,
-        submeshes: carParts,
+        submeshes: structuredClone(carParts),
         siblingZtd: "comet.ztd",
         bones: [
           { index: 0, name: "chassis", parent: -1, pos: [0, 0, 0.65] },
@@ -531,15 +540,15 @@ export async function demoInvoke(command, args = {}) {
     case "studio_list_ztd_textures":
       return {
         textures: [
-          { index: 0, name: "vehicle_badge" },
-          { index: 1, name: "vehicle_normal" },
+          { ...texture(0), name: "vehicle_badge" },
+          { ...texture(0), index: 1, name: "vehicle_normal" },
         ],
       };
     case "open_ttpf_pool":
-      return { textureCount: args.path.includes("props") ? 10796 : 10013 };
+      return { textureCount: poolSize(args.path) };
     case "list_ttpf_entries": {
       let entries = Array.from(
-        { length: args.path.includes("props") ? 10796 : 10013 },
+        { length: poolSize(args.path) },
         (_, i) => texture(i),
       );
       if (args.query)
@@ -556,8 +565,9 @@ export async function demoInvoke(command, args = {}) {
         entries: entries.slice(args.offset, args.offset + args.limit),
       };
     }
-    case "studio_decode_ztd_texture_vimg1":
     case "decode_ttpf_entry_vimg1":
+      return image(args, texture(args.index ?? 0));
+    case "studio_decode_ztd_texture_vimg1":
     case "load_image_vimg1":
       return image(args);
     case "studio_stage_model_replace":
@@ -596,6 +606,9 @@ export async function demoInvoke(command, args = {}) {
           name: "Vice Lighting",
           version: "1.0.0",
           fileCount: 3,
+          kind: "package",
+          path: (args.runnerPath || runners[0].path) + "/packages/vice-lighting",
+          hasManifest: true,
         },
       ];
     case "studio_install_staged":
@@ -642,6 +655,14 @@ export async function demoInvoke(command, args = {}) {
       );
     case "devbridge_ping":
       return { connected: false };
+    case "devbridge_reload":
+      return "Browser preview: reload simulated.";
+    case "studio_devbridge_logs":
+      return { entries: [{ level: "info", message: "Synthetic Studio preview log" }].slice(0, args.limit ?? 200) };
+    case "studio_devbridge_perf":
+      return { fps: 60, frameTimeMs: 16.67, preview: true };
+    case "studio_devbridge_eval":
+      return "Browser preview: Luau evaluation requires a live Runner.";
     default:
       throw Error(command + " requires the desktop backend.");
   }

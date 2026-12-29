@@ -34,6 +34,10 @@ export function mount(ctx) {
     classes,
   );
   rail.append(head, list, pager);
+  const loading = el("div", "viewport-loading");
+  loading.hidden = true;
+  loading.setAttribute("role", "status");
+  viewport.append(loading);
   root.append(rail, viewport);
   ctx.stage.append(root);
   let child,
@@ -41,6 +45,7 @@ export function mount(ctx) {
     selected,
     work,
     detail,
+    socket = null,
     part = null,
     partPayload = null,
     isolated = false,
@@ -261,14 +266,25 @@ export function mount(ctx) {
         bones = el("div");
       filter.placeholder = "Find a socket";
       filter.setAttribute("aria-label", "Search bone sockets");
+      bones.setAttribute("role", "group");
+      bones.setAttribute("aria-label", "Bone sockets");
       const paint = () => {
         bones.replaceChildren();
         for (const b of work.bones.filter((b) =>
           b.name.toLowerCase().includes(filter.value.toLowerCase()),
-        ))
-          bones.append(
-            button(b.name, () => child.highlightBone(b.index), "model-row"),
-          );
+        )) {
+          const row = button(b.name, () => {
+            socket = b.index;
+            child.highlightBone(socket);
+            for (const item of bones.children) {
+              item.classList.toggle("active", item === row);
+              item.setAttribute("aria-pressed", String(item === row));
+            }
+          }, "model-row socket-row");
+          row.classList.toggle("active", socket === b.index);
+          row.setAttribute("aria-pressed", String(socket === b.index));
+          bones.append(row);
+        }
       };
       filter.oninput = paint;
       paint();
@@ -350,20 +366,22 @@ export function mount(ctx) {
         renderInspector();
       };
       body.append(selector);
+      const source = el("small", "muted", glbPath || "No replacement selected");
       body.append(
         button("Choose .glb / .obj", () =>
           ctx.run(async () => {
+            const selectionId = loadSeq;
             const path = await ctx.invoke("pick_file", {
               title: "Align replacement mesh",
               extensions: ["glb", "obj"],
             });
-            if (!path || !life.alive) return;
+            if (!path || !life.alive || selectionId !== loadSeq || !source.isConnected) return;
             glbPath = path;
-            await previewMesh();
-            renderInspector();
+            source.textContent = path;
+            schedulePreview(transform.valid());
           }),
         ),
-        el("small", "muted", glbPath || "No replacement selected"),
+        source,
       );
       const auto = el("input");
       auto.type = "checkbox";
@@ -371,7 +389,7 @@ export function mount(ctx) {
       auto.setAttribute("aria-label", "Auto-Fit to Donor");
       auto.onchange = () => {
         fit = auto.checked;
-        schedulePreview();
+        schedulePreview(transform.valid());
       };
       const label = el("label", "check-row");
       label.append(auto, document.createTextNode("Auto-Fit to Donor"));
@@ -389,19 +407,17 @@ export function mount(ctx) {
             step: 0.01,
             description: "Uniform size after auto-fit.",
           },
-          ...["X", "Y", "Z"].flatMap((axis, i) => [
-            {
-              key: "offset" + i,
-              label: "Offset " + axis,
-              group: "Position",
-              kind: "float",
-              value: translation[i],
-              min: -20,
-              max: 20,
-              step: 0.01,
-              description: "Translation in donor model units.",
-            },
-          ]),
+          ...["X", "Y", "Z"].map((axis, i) => ({
+            key: "offset" + i,
+            label: "Offset " + axis,
+            group: "Position",
+            kind: "float",
+            value: translation[i],
+            min: -20,
+            max: 20,
+            step: 0.01,
+            description: "Translation in donor model units.",
+          })),
           ...["X", "Y", "Z"].map((axis, i) => ({
             key: "rotate" + i,
             label: "Rotate " + axis,
@@ -415,6 +431,10 @@ export function mount(ctx) {
           })),
         ],
         () => {
+          if (!transform.valid()) {
+            schedulePreview(false);
+            return;
+          }
           for (const u of transform.updates()) {
             if (u.key === "scale") scale = u.value;
             else if (u.key.startsWith("offset"))
@@ -444,6 +464,13 @@ export function mount(ctx) {
       const replaceActions = el("div", "replace-actions");
       replaceActions.append(
         stage,
+        button("Reset Transform", () => {
+          scale = 1;
+          translation = [0, 0, 0];
+          rotation = [0, 0, 0];
+          renderInspector();
+          schedulePreview();
+        }),
         button("Cancel Preview", () => {
           ++overlaySeq;
           clearTimeout(previewTimer);
@@ -475,22 +502,6 @@ export function mount(ctx) {
           "accent",
         ),
       );
-      body.append(
-        button("Build FK Pose Luau", () =>
-          ctx.run(async () => {
-            const luau = await ctx.invoke("studio_build_fk_pose_luau", {
-              bones: work.bones.slice(0, 1).map((b) => ({
-                boneId: b.index,
-                rotDeg: [0, 0, 0],
-                scale: 1,
-                weight: 1,
-              })),
-            });
-            const pre = el("pre", "luau-preview", luau);
-            body.append(pre);
-          }),
-        ),
-      );
     }
   }
   function alignment() {
@@ -503,6 +514,7 @@ export function mount(ctx) {
     };
   }
   async function previewMesh() {
+    clearTimeout(previewTimer);
     const id = ++overlaySeq;
     previewReady = false;
     const a = target(),
@@ -525,7 +537,7 @@ export function mount(ctx) {
     child.setOverlayMesh(payload, { mode: "ghost" });
     previewReady = true;
   }
-  function schedulePreview() {
+  function schedulePreview(valid = true) {
     ++overlaySeq;
     clearTimeout(previewTimer);
     previewReady = false;
@@ -533,7 +545,7 @@ export function mount(ctx) {
       (b) => b.textContent === "Stage Aligned Replacement",
     );
     if (b) b.disabled = true;
-    if (glbPath)
+    if (glbPath && valid)
       previewTimer = setTimeout(
         () =>
           ctx.run(async () => {
@@ -550,22 +562,15 @@ export function mount(ctx) {
     if (!life.alive) return;
     renderedTarget = a;
     child?.dispose();
-    viewport.replaceChildren();
     child = renderer({
       ...ctx,
       stage: viewport,
       asset: { ...a, name: a.displayName || a.name || a.entryName },
-      exportModel: () => exportMesh(a),
-      replaceModel: () => {
-        tab = "Replace";
-        renderInspector();
-      },
       loadMesh: () =>
         payload || ctx.invoke("studio_load_rpf_model_vmesh1", args(a)),
-      loadDetail: async () => {
-        const d = await ctx.invoke("studio_inspect_rpf_model", args(a));
-        return a === selected ? { ...d, bones: work.bones } : d;
-      },
+      loadDetail: () => a === selected
+        ? { ...detail, bones: work.bones }
+        : ctx.invoke("studio_inspect_rpf_model", args(a)),
       loadTexture: (textureKey) =>
         ctx.invoke("studio_load_model_texture_vimg1", {
           ...args(a),
@@ -579,6 +584,9 @@ export function mount(ctx) {
     const id = ++loadSeq;
     ++overlaySeq;
     selected = a;
+    socket = null;
+    child?.dispose();
+    child = renderedTarget = null;
     part = null;
     partPayload = null;
     glbPath = "";
@@ -590,23 +598,24 @@ export function mount(ctx) {
     list
       .querySelectorAll(".model-row")
       .forEach((r) => r.classList.toggle("selected", r.dataset.model === a.model));
-    const loading = el(
-      "div",
-      "viewport-loading",
-      `Loading ${a.displayName || a.model}…`,
-    );
-    viewport.append(loading);
+    loading.textContent = `Loading ${a.displayName || a.model}…`;
+    loading.hidden = false;
     ctx.inspect(null);
-    const [w, d] = await Promise.all([
-      ctx.invoke("studio_inspect_vehicle_workbench", { model: a.model }),
-      ctx.invoke("studio_inspect_rpf_model", args(a)),
-    ]);
-    if (!life.alive || id !== loadSeq) return;
-    work = w;
-    detail = d;
-    await loadRenderer(a);
-    loading.remove();
-    if (life.alive && id === loadSeq) renderInspector();
+    try {
+      const [w, d] = await Promise.all([
+        ctx.invoke("studio_inspect_vehicle_workbench", { model: a.model }),
+        ctx.invoke("studio_inspect_rpf_model", args(a)),
+      ]);
+      if (!life.alive || id !== loadSeq) return;
+      work = w;
+      detail = d;
+      await loadRenderer(a);
+      if (life.alive && id === loadSeq) renderInspector();
+    } catch (error) {
+      if (life.alive && id === loadSeq) throw error;
+    } finally {
+      if (id === loadSeq) loading.hidden = true;
+    }
   }
   async function load() {
     const id = ++seq;

@@ -159,7 +159,11 @@ export function mount(ctx) {
   );
   const hud = el("div");
   hud.id = "hud";
-  hud.append(el("strong", "", ctx.asset.name), el("span", "", "Loading mesh…"));
+  const meshStats = el("span", "", "Loading mesh…");
+  hud.append(
+    el("strong", "", ctx.asset.external ? `External model · ${ctx.asset.name}` : ctx.asset.name),
+    meshStats,
+  );
   const message = el("div", "notice model-message");
   message.hidden = true;
   const hint = el(
@@ -226,38 +230,32 @@ export function mount(ctx) {
       distance = fittedDistance();
       yaw = 0.8;
       pitch = 0.4;
+      requestRender();
     }
   });
   const boundsBtn = button("Bounds", () => {
     bounds = !bounds;
     boundsBtn.setAttribute("aria-pressed", String(bounds));
+    requestRender();
   });
   boundsBtn.setAttribute("aria-pressed", "false");
   const gridBtn = button("Grid", () => {
     grid = !grid;
     gridBtn.setAttribute("aria-pressed", String(grid));
+    requestRender();
   });
   gridBtn.setAttribute("aria-pressed", "true");
   const turnBtn = button("Turntable", () => {
     turntable = !turntable;
     turnBtn.setAttribute("aria-pressed", String(turntable));
+    if (!turntable) {
+      window.cancelAnimationFrame(frameId);
+      frameId = 0;
+      lastTime = 0;
+    }
+    requestRender();
   });
   turnBtn.setAttribute("aria-pressed", "false");
-  const exportBtn = button(
-    "Export GLB",
-    () =>
-      ctx.run(async () => {
-        await ctx.exportModel();
-      }),
-    "accent",
-  );
-  const replaceBtn = button("Replace with GLB", () =>
-    ctx.run(ctx.replaceModel),
-  );
-  replaceBtn.disabled = true;
-  replaceBtn.title = ctx.asset.external
-    ? "Choose a donor game model in the catalog to replace"
-    : "Stage a GLB replacement";
   const presets = [
     ["Front", -Math.PI / 2, 0],
     ["Side", 0, 0],
@@ -268,15 +266,17 @@ export function mount(ctx) {
       yaw = y;
       pitch = p;
       root.dataset.camera = label;
+      requestRender();
     }),
   );
   const bonesBtn = button("Bones", () => {
     bones = !bones;
     bonesBtn.setAttribute("aria-pressed", String(bones));
+    requestRender();
   });
   bonesBtn.setAttribute("aria-pressed", "false");
   const shot = button("Screenshot", () => {
-    render(performance.now(), false);
+    requestRender();
     canvas.toBlob((blob) => {
       if (blob)
         download(
@@ -295,8 +295,6 @@ export function mount(ctx) {
     boundsBtn,
     gridBtn,
     turnBtn,
-    exportBtn,
-    replaceBtn,
   );
   control.push(
     ...presets,
@@ -305,7 +303,6 @@ export function mount(ctx) {
     boundsBtn,
     gridBtn,
     turnBtn,
-    exportBtn,
     bonesBtn,
     shot,
   );
@@ -318,7 +315,7 @@ export function mount(ctx) {
     message.hidden = false;
     message.classList.add("error");
     ctx.log(message.textContent);
-    hud.lastChild.textContent = "Mesh unavailable";
+    meshStats.textContent = "Mesh unavailable";
   }
   function compile(type, source) {
     const s = gl.createShader(type);
@@ -469,11 +466,19 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform floa
     gl.enable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
   }
-  function render(time, schedule = true) {
+  function requestRender() {
     if (!life.alive || !gl || !program) return;
-    const dt = lastTime ? Math.min((time - lastTime) / 1000, 0.1) : 0;
+    render();
+    if (turntable && !frameId) frameId = window.requestAnimationFrame(spin);
+  }
+  function spin(time) {
+    frameId = 0;
+    if (!turntable) return;
+    if (lastTime) yaw += Math.min((time - lastTime) / 1000, 0.1) * 0.4;
     lastTime = time;
-    if (turntable) yaw += dt * 0.4;
+    requestRender();
+  }
+  function render() {
     // Supersampling keeps edges and PNG readback crisp without MSAA resolve feedback in WebView/ANGLE.
     const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2);
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)),
@@ -597,8 +602,10 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform floa
       }
     }
     root.dataset.bonesVisible = String(bones && boneJoints > 0);
-    if (schedule) frameId = window.requestAnimationFrame(render);
   }
+  const resize = new ResizeObserver(requestRender);
+  resize.observe(canvas);
+  life.on(mode, "change", requestRender);
   life.on(canvas, "contextmenu", (e) => e.preventDefault());
   life.on(canvas, "pointerdown", (e) => {
     canvas.focus();
@@ -622,6 +629,7 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform floa
       yaw -= dx * 0.007;
       pitch = Math.max(-1.5, Math.min(1.5, pitch + dy * 0.007));
     }
+    requestRender();
   });
   life.on(canvas, "pointerup", () => (drag = null));
   life.on(canvas, "pointercancel", () => (drag = null));
@@ -635,6 +643,7 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform floa
         radius * 10000,
         Math.max(radius * 0.03, distance * Math.exp(e.deltaY * 0.001)),
       );
+      requestRender();
     },
     { passive: false },
   );
@@ -645,6 +654,7 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform floa
     }
   });
   life.add(() => {
+    resize.disconnect();
     window.cancelAnimationFrame(frameId);
     if (gl) {
       resources.reverse().forEach((dispose) => dispose());
@@ -667,8 +677,7 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform floa
       );
       target = mesh.min.map((v, i) => (v + mesh.max[i]) / 2);
       distance = fittedDistance();
-      hud.lastChild.textContent = `${mesh.count.toLocaleString()} verts · ${(mesh.indices.length / 3).toLocaleString()} tris · 1 submesh`;
-      hud.append(el("div", "", `${mesh.material} · LOD ${mesh.lod}`));
+      if (!ctx.asset.external) hud.append(el("div", "", `${mesh.material} · LOD ${mesh.lod}`));
       let start = 0;
       const metadata = new Map(
         (detail.submeshes || []).map((p) => [p.index, p]),
@@ -702,13 +711,11 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform floa
       if (start !== mesh.indices.length)
         throw Error("Submesh ranges do not cover VMESH1");
       init();
-      hud.querySelector("span").textContent =
+      meshStats.textContent =
         `${mesh.count.toLocaleString()} verts | ${(mesh.indices.length / 3).toLocaleString()} tris | ${parts.length} parts`;
-      bonesBtn.disabled = !boneJoints;
       control.forEach((b) => (b.disabled = false));
       bonesBtn.disabled = !boneJoints;
-      replaceBtn.disabled = !!ctx.asset.external;
-      frameId = window.requestAnimationFrame(render);
+      requestRender();
       await Promise.all(
         parts.map(async (part) => {
           const key = part.textureName || part.textureHash;
@@ -760,17 +767,21 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform floa
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.generateMipmap(gl.TEXTURE_2D);
     root.dataset.textures = String(parts.filter((p) => p.texture).length);
+    requestRender();
   }
   life.setPartVisible = (index, visible) => {
     const p = parts.find((p) => p.index === index);
-    if (p) p.visible = visible;
+    if (p) {
+      p.visible = visible;
+      requestRender();
+    }
   };
   life.replaceTexture = (index, image) => {
     const p = parts.find((p) => p.index === index);
     if (p) {
       p.replaced = true;
-      upload(p, image);
       mode.value = "Textured";
+      upload(p, image);
       root.dataset.replacedTexture = String(index);
     }
   };
@@ -819,10 +830,12 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform floa
       );
       distance = fittedDistance();
     }
+    requestRender();
   };
   life.highlightBone = (index) => {
     highlighted = index;
     root.dataset.highlightedBone = String(index);
+    requestRender();
   };
   life.add(() =>
     overlayCleanup
