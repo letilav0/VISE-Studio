@@ -2346,3 +2346,95 @@ kbd {
   display: block;
   margin-top: 2px;
 }
+[data-view="addons"] > [data-view="addons"] {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 26px 24px;
+  height: 100%;
+  overflow: auto;
+}
+[data-view="addons"] h2 {
+  margin: 0;
+  font-size: 20px;
+}
+[data-view="addons"] .toolbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+[data-view="addons"] .tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+[data-view="addons"] .tabs button.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+[data-view="addons"] .workbench-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 980px;
+}
+[data-view="addons"] form.card {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  padding: 18px 20px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+[data-view="addons"] form.card .field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+[data-view="addons"] form.card .field input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+[data-view="addons"] form.card .field output {
+  font-size: 11px;
+  color: var(--fg-3);
+}
+[data-view="addons"] form.card > .notice,
+[data-view="addons"] form.card > p,
+[data-view="addons"] form.card > div:not(.field),
+[data-view="addons"] form.card > button[type="submit"] {
+  grid-column: 1 / -1;
+}
+[data-view="addons"] form.card > button[type="submit"] {
+  justify-self: start;
+  margin-top: 4px;
+}
+[data-view="addons"] details {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  padding: 12px 16px;
+}
+[data-view="addons"] details summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+[data-view="addons"] details pre.mono {
+  margin: 10px 0 0;
+  padding: 12px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg-code);
+  max-height: 280px;
+  overflow: auto;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

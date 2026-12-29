@@ -453,6 +453,7 @@ export async function demoInvoke(command, args = {}) {
     case "studio_load_model_texture_vimg1":
       return modelTexture(args.textureKey);
     case "studio_parse_zmap_entities":
+    case "studio_read_editable_placements":
       return {
         name: "downtown.zmap",
         total: placements.length,

@@ -250,9 +250,9 @@ try {
     await show("vehicles");
     check(
       await evaluate(
-        `document.querySelectorAll('#destinations button').length===6`,
+        `document.querySelectorAll('#destinations button').length===7`,
       ),
-      "Six clean destinations",
+      "Seven clean destinations",
     );
     check(
       await evaluate(
@@ -346,12 +346,11 @@ try {
       "Cancel restores donor",
     );
     await inspectorClick("Info");
-    await inspectorClick("Build FK Pose Luau");
     check(
       await evaluate(
-        `document.querySelector('#inspector pre').textContent.includes('--!strict')`,
+        `document.querySelector('#inspector').textContent.includes('Pfister Comet S2') && !document.querySelector('#inspector').textContent.includes('Build FK Pose Luau')`,
       ),
-      "FK pose command exposed",
+      "Vehicle Info tab stays clean without broken FK pose button",
     );
     await inspectorClick("Parts");
     await inspectorClick("Front Bumper 1");
@@ -503,7 +502,7 @@ try {
     await click("Live DevBridge");
     check(
       await evaluate(
-        `document.querySelector('.anim-status').textContent.includes('Offline')`,
+        `(document.querySelector('#bridge')?.textContent || '').includes('Offline')`,
       ),
       "Offline Live DevBridge remains usable",
     );
@@ -1029,7 +1028,7 @@ try {
       await screenshot(`dictionary-${width}x${height}-${dpr}`);
     }
   await show("models");
-  await click("Replace with GLB");
+  await inspectorClick("Replace with GLB");
   check(
     await evaluate(
       'window.__VISE_STUDIO__.state.staged.some(c=>c.kind==="model")',
@@ -1167,12 +1166,17 @@ try {
     "External model opens without a game donor",
   );
   await screenshot("external-model");
+  await show("addons");
+  await until(
+    `document.querySelector('.addons-view, [data-view="addons"]')?.textContent.includes('Custom Weapon')`,
+  );
+  await screenshot("addons-wizards");
   await evaluate('document.querySelector("#commands").click()');
   check(
     await evaluate(
-      '!document.querySelector("#palette").hidden && document.querySelectorAll(".palette-command").length===6',
+      '!document.querySelector("#palette").hidden && document.querySelectorAll(".palette-command").length===7',
     ),
-    "Command palette exposes six destinations",
+    "Command palette exposes seven destinations",
   );
   await evaluate(
     'document.querySelector("#palette-close").click();document.querySelector("#console-toggle").click()',

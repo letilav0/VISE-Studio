@@ -5,7 +5,9 @@ export function mount(ctx) {
   const root = viewRoot("texture_view"),
     life = scope(root),
     isPool = /\.ttpf$/i.test(ctx.asset.path),
-    layout = el("div", isPool ? "texture-layout" : "view"),
+    dictionary = ctx.asset.dictionary,
+    hasEntries = isPool || Boolean(dictionary),
+    layout = el("div", hasEntries ? "texture-layout" : "view"),
     main = el("div", "texture-main");
   let offset = 0,
     total = 0,
@@ -21,21 +23,21 @@ export function mount(ctx) {
     pan = { x: 0, y: 0 },
     fitting = true,
     drag = null,
-    gridMode = true,
+    gridMode = !dictionary,
     pngPath = null,
     thumbObserver = null,
     resizeObserver = null,
     queryTimer;
   const rail = el("div", "texture-rail"),
     railHead = el("div", "texture-rail-head"),
-    count = el("h2", "", "Loading texture pool…"),
+    count = el("h2", "", "Loading textures…"),
     search = el("input"),
     formats = el("select"),
     entries = el("div", "texture-entries pane-scroll"),
     paging = el("div", "texture-paging"),
     pageLabel = el("span");
-  search.placeholder = "Search 64-bit key…";
-  search.setAttribute("aria-label", "Search texture key");
+  search.placeholder = dictionary ? "Search texture names…" : "Search 64-bit key…";
+  search.setAttribute("aria-label", dictionary ? "Search texture names" : "Search texture key");
   formats.setAttribute("aria-label", "DXGI format filter");
   const allFormat = el("option", "", "All DXGI formats");
   allFormat.value = "";
@@ -60,7 +62,7 @@ export function mount(ctx) {
     });
   paging.append(prev, pageLabel, next);
   railHead.append(
-    el("div", "eyebrow", "Texture Pool"),
+    el("div", "eyebrow", dictionary ? "Texture Dictionary" : "Texture Pool"),
     count,
     search,
     formats,
@@ -68,7 +70,7 @@ export function mount(ctx) {
     paging,
   );
   rail.append(railHead, entries);
-  if (isPool) layout.append(rail);
+  if (hasEntries) layout.append(rail);
   layout.append(main);
   root.append(layout);
   ctx.stage.append(root);
@@ -100,14 +102,12 @@ export function mount(ctx) {
       draw();
     }),
     exportBtn = button("Export PNG", () => ctx.run(exportPng), "accent"),
-    encodeBtn = button("Replace with PNG", () => {
+    encodeBtn = button(dictionary ? "Replace Texture" : "Replace with PNG", () => {
       encodeDrawer.hidden = !encodeDrawer.hidden;
     });
   toolbar.append(mipLabel, channels, fitBtn, actualBtn, exportBtn, encodeBtn);
+  encodeBtn.hidden = !hasEntries;
   encodeBtn.disabled = !isPool;
-  encodeBtn.title = isPool
-    ? "Stage a PNG replacement for this texture"
-    : "Choose a game pool texture to replace";
   const encodeDrawer = el("div", "encode-drawer");
   encodeDrawer.hidden = true;
   const fields = el("div", "encode-fields");
@@ -129,7 +129,7 @@ export function mount(ctx) {
     "encode-png",
   );
   const encodeFormat = el("select");
-  ["BC1", "BC3", "BC5", "BC7"].forEach((f) => {
+  ["BC1", "BC1_UNORM_SRGB", "BC3", "BC3_UNORM_SRGB", "BC5", "BC5_SNORM", "BC7", "BC7_UNORM_SRGB"].forEach((f) => {
     const o = el("option", "", f);
     o.value = f;
     encodeFormat.append(o);
@@ -146,44 +146,64 @@ export function mount(ctx) {
   const key = el("input");
   key.readOnly = true;
   key.placeholder = "0x0000000000000000";
-  [
-    ["Source PNG", png],
-    ["Format", encodeFormat],
-    ["Pool", pool],
-    ["Key64", key],
-  ].forEach(([label, node]) => {
-    const l = el("label", "", label);
-    l.append(node);
-    fields.append(l);
-  });
+  const newKey = el("input");
+  newKey.placeholder = "texture_name or 0x…";
+  const action = el("select");
+  for (const [value, label] of [["replace", "Replace stock key"], ["add", "Add new key (ACTION_ADD)"]]) {
+    const option = el("option", "", label);
+    option.value = value;
+    action.append(option);
+  }
+  function addField(label, input) {
+    const field = el("label", "", label);
+    field.append(input);
+    fields.append(field);
+    return field;
+  }
+  addField("Source PNG", png);
+  if (isPool) {
+    addField("Action", action);
+    addField("Pool", pool);
+  }
+  const formatField = addField("Format", encodeFormat);
+  const stockField = addField(dictionary ? "Texture name" : "Stock key", key);
+  const newKeyField = addField("Texture name or hex key", newKey);
+  const encodeHint = dictionary
+    ? el("p", "muted", "Use a PNG with the same width and height as the selected texture.")
+    : el("p", "muted", "Named keys may receive a suffix to fit the pool shard. The staged file shows the final name and key.");
   const encodeError = notice("", true),
     encodeActions = el("div", "encode-actions");
   const saveEncode = button(
     "Stage Replacement",
     () =>
       ctx.run(async () => {
-        if (
-          !pngPath ||
-          !pool.value.trim() ||
-          !/^(?:0x)?[a-f0-9]{16}$/i.test(key.value.trim())
-        ) {
-          encodeError.textContent =
-            "Choose a PNG, enter the target pool and a 16-digit hex key.";
+        const adding = isPool && action.value === "add";
+        if (!pngPath || (adding ? !newKey.value.trim() : !selected)) {
+          encodeError.textContent = adding
+            ? "Choose a PNG and enter a new texture name or hex key."
+            : "Select a texture and choose a PNG.";
           return;
         }
         saveEncode.disabled = true;
         encodeError.textContent = "";
         try {
-          const result = await ctx.invoke("studio_stage_texture_replace", {
-            pngPath,
-            format: encodeFormat.value,
-            poolPath: pool.value.trim(),
-            keyHex: key.value.trim(),
-          });
-          if (!life.alive) return;
+          const current = selected;
+          const result = dictionary
+            ? await ctx.invoke("studio_stage_ztd_texture_replace", {
+                ...dictionary, pngPath, textureName: current.name,
+              })
+            : adding
+              ? await ctx.invoke("studio_stage_dgtex_add", {
+                  poolRel: ctx.asset.path, textureKey: newKey.value.trim(),
+                  pngPath, format: encodeFormat.value,
+                })
+              : await ctx.invoke("studio_stage_dgtex_replace", {
+                  pngPath, poolRel: ctx.asset.path, textureKey: current.keyHex,
+                });
           await ctx.refreshStaged();
-          ctx.toast("Staged: " + key.value.trim());
-          encodeDrawer.hidden = true;
+          if (!life.alive) return;
+          ctx.toast("Staged: " + result.title);
+          if (current === selected) encodeDrawer.hidden = true;
         } catch (e) {
           if (life.alive) encodeError.textContent = String(e.message || e);
         } finally {
@@ -196,7 +216,17 @@ export function mount(ctx) {
     button("Cancel", () => (encodeDrawer.hidden = true)),
     saveEncode,
   );
-  encodeDrawer.append(fields, encodeError, encodeActions);
+  function updateAction() {
+    const adding = isPool && action.value === "add";
+    newKeyField.hidden = formatField.hidden = !adding;
+    stockField.hidden = adding;
+    encodeHint.hidden = !adding && !dictionary;
+    saveEncode.textContent = adding ? "Stage Texture Add-on" : "Stage Replacement";
+    encodeError.textContent = "";
+  }
+  action.onchange = updateAction;
+  updateAction();
+  encodeDrawer.append(fields, encodeHint, encodeError, encodeActions);
   const error = notice("", true),
     surface = el("div", "image-surface"),
     canvas = el("canvas"),
@@ -209,7 +239,7 @@ export function mount(ctx) {
   const source = el("canvas");
   const off = () => source.getContext("2d");
   const target = () => canvas.getContext("2d");
-  let pageEntries = [];
+  let pageEntries = [], dictionaryEntries = [];
   exportBtn.disabled = true;
   mip.disabled = true;
   function paintChannels() {
@@ -301,8 +331,10 @@ export function mount(ctx) {
     png.textContent = "Choose PNG...";
     png.title = "";
     encodeError.textContent = "";
-    key.value = entry?.keyHex || "";
+    key.value = entry?.keyHex || entry?.name || "";
+    encodeBtn.disabled = Boolean(dictionary && !entry);
     encodeFormat.value =
+      [...encodeFormat.options].find((option) => option.value === entry?.formatName)?.value ||
       entry?.formatName?.match(/^BC[1357](?=_|$)/i)?.[0].toUpperCase() || "BC7";
     image = null;
     draw();
@@ -325,17 +357,14 @@ export function mount(ctx) {
     dimensions.textContent = "Decoding…";
     exportBtn.disabled = mip.disabled = true;
     try {
-      const payload = await ctx.invoke(
-        isPool ? "decode_ttpf_entry_vimg1" : "load_image_vimg1",
-        isPool
-          ? {
-              path: ctx.asset.path,
-              index: entry.index,
-              mipLevel,
-              maxDim: reset ? 2048 : null,
-            }
-          : { path: ctx.asset.path },
-      );
+      const payload = dictionary
+        ? await ctx.invoke("studio_decode_ztd_texture_vimg1", { ...dictionary, textureIndex: entry.index })
+        : await ctx.invoke(
+            isPool ? "decode_ttpf_entry_vimg1" : "load_image_vimg1",
+            isPool
+              ? { path: ctx.asset.path, index: entry.index, mipLevel, maxDim: reset ? 2048 : null }
+              : { path: ctx.asset.path },
+          );
       if (!life.alive || id !== decodeSeq) return;
       image = decodeImage(payload);
       if (reset) {
@@ -354,7 +383,7 @@ export function mount(ctx) {
         decodedMip: image.mip,
       });
       ctx.log(
-        `Decoded ${entry?.keyHex || ctx.asset.name} · ${image.width} × ${image.height} · Mip ${image.mip}`,
+        `Decoded ${entry?.keyHex || entry?.name || ctx.asset.name} · ${image.width} × ${image.height} · Mip ${image.mip}`,
       );
     } catch (e) {
       if (life.alive && id === decodeSeq) {
@@ -366,13 +395,12 @@ export function mount(ctx) {
   }
   async function exportPng() {
     if (!image) return;
-    if (isPool) {
-      const r = await ctx.invoke("export_ttpf_png", {
-        path: ctx.asset.path,
-        index: selected.index,
-        mipLevel: image.mip,
-        outPath: null,
-      });
+    if (hasEntries) {
+      const r = dictionary
+        ? await ctx.invoke("studio_export_ztd_png", { ...dictionary, textureIndex: selected.index, outPath: null })
+        : await ctx.invoke("export_ttpf_png", {
+            path: ctx.asset.path, index: selected.index, mipLevel: image.mip, outPath: null,
+          });
       if (life.alive)
         ctx.log(r.saved ? `Exported ${r.path}` : "PNG export canceled");
     } else {
@@ -404,7 +432,9 @@ export function mount(ctx) {
           let img = thumbCache.get(cacheKey);
           if (!img) {
             img = decodeImage(
-              await ctx.invoke("decode_ttpf_entry_vimg1", {
+              dictionary
+                ? await ctx.invoke("studio_decode_ztd_texture_vimg1", { ...dictionary, textureIndex: task.entry.index })
+                : await ctx.invoke("decode_ttpf_entry_vimg1", {
                 path: ctx.asset.path,
                 index: task.entry.index,
                 mipLevel: null,
@@ -472,33 +502,34 @@ export function mount(ctx) {
         },
         "texture-entry",
       );
-      row.title = `${entry.keyHex} | ${entry.width} x ${entry.height} | ${entry.formatName} | ${entry.mipCount} mips`;
+      const name = entry.keyHex || entry.name;
+      row.title = `${name} | ${entry.width} x ${entry.height} | ${entry.formatName}`;
       row.dataset.index = String(entry.index);
       row.classList.toggle("selected", entry.index === selected?.index);
       if (gridMode) {
         const thumb = el("canvas");
-        thumb.setAttribute("aria-label", `Texture ${entry.keyHex}`);
+        thumb.setAttribute("aria-label", `Texture ${name}`);
         thumb.dataset.index = String(entry.index);
         row.append(thumb);
         if (thumbObserver) thumbObserver.observe(thumb);
         else if (i < 12) thumbQueue.push({ entry, canvas: thumb, generation });
       }
       row.append(
-        el("span", "key", entry.keyHex),
+        el("span", "key", name),
         el("small", "", `${entry.width}×${entry.height} · ${entry.formatName}`),
       );
       entries.append(row);
     });
     if (!pageEntries.length)
-      entries.append(el("div", "inspector-empty", "No matching texture keys."));
+      entries.append(el("div", "inspector-empty", "No matching textures."));
     pump();
   }
   async function loadPage() {
     const id = ++pageSeq;
     prev.disabled = next.disabled = true;
-    count.textContent = "Loading texture pool…";
+    count.textContent = "Loading textures…";
     try {
-      const p = await ctx.invoke("list_ttpf_entries", {
+      const p = dictionary ? dictionaryPage() : await ctx.invoke("list_ttpf_entries", {
         path: ctx.asset.path,
         offset,
         limit: 100,
@@ -539,6 +570,16 @@ export function mount(ctx) {
         fail(e);
       }
     }
+  }
+  function dictionaryPage() {
+    const filtered = dictionaryEntries.filter((entry) =>
+      entry.name.toLowerCase().includes(query) && (!formatFilter || entry.formatName === formatFilter),
+    );
+    return {
+      total: filtered.length,
+      entries: filtered.slice(offset, offset + 100),
+      formats: [...new Set(dictionaryEntries.map((entry) => entry.formatName))].sort(),
+    };
   }
   search.oninput = () => {
     clearTimeout(queryTimer);
@@ -613,6 +654,10 @@ export function mount(ctx) {
     try {
       if (isPool) {
         await ctx.invoke("open_ttpf_pool", { path: ctx.asset.path });
+        if (life.alive) await loadPage();
+      } else if (dictionary) {
+        const result = await ctx.invoke("studio_list_ztd_textures", dictionary);
+        dictionaryEntries = result.textures.map((entry) => ({ ...entry, formatName: entry.format }));
         if (life.alive) await loadPage();
       } else await selectEntry(null);
     } catch (e) {

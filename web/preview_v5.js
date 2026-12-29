@@ -608,6 +608,12 @@ export function v5Fixture(command, a, stage, mesh) {
           lua(a.bones) +
           "\nreturn bones",
       );
+    case "studio_preview_addon":
+      return `-- Synthetic ${a.kind || "addon"} preview\n${JSON.stringify(a.req || {}, null, 2)}`;
+    case "studio_read_editable_placements":
+      return undefined;
+    case "studio_stage_dgtex_replace":
+      return stage("texture", "Replace DGTEX", `${a.poolPath || "data/ttdb/ui/ttdb_ui.ttpf"}:${a.keyHex || "0x0"}`, a.pngPath || "Texture replace");
     case "studio_stage_custom_weapon":
       return stage("addon", "Custom weapon", `weapons/${a.name || a.id || "custom_weapon"}.json`, a.glbPath || "Weapon wizard");
     case "studio_stage_timecycle_preset":

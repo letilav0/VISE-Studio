@@ -8,17 +8,99 @@ export function mountPlacements(ctx, host, data) {
   const scroll = el("div", "placements-table-scroll pane-scroll"), table = el("table", "placements-table"), head = el("thead"), headings = el("tr"), tbody = el("tbody");
   for (const h of ["Archetype", "X, Y, Z", "Scale", "LOD", "Action"]) headings.append(el("th", "", h));
   head.append(headings); table.append(head, tbody); scroll.append(table);
-  const entities = data.entities || [], min = data.boundsMin || [0,0,0], max = data.boundsMax || [1,1,1];
+  const entities = data.entities || [], min = [...(data.boundsMin || [0,0,0])], max = [...(data.boundsMax || [1,1,1])];
   let selected = null, zoom = 1, pan = [0,0], drag = null, points = [], rows = new Map();
+  const editor = el("form", "panel encode-drawer");
+  let saving = false;
+  editor.hidden = true;
   const reset = () => { zoom = 1; pan = [0,0]; draw(); };
   toolbar.append(search, button("Frame map", reset), readout);
-  root.append(toolbar, canvas, scroll); host.append(root);
+  root.append(toolbar, canvas, editor, scroll); host.append(root);
   function filtered() { return entities.filter(e => e.archetype.toLowerCase().includes(search.value.toLowerCase())); }
   function select(entity, reveal = false) {
     selected = entity.index;
     for (const [index,row] of rows) { row.classList.toggle("selected", index === selected); row.setAttribute("aria-selected", String(index === selected)); }
     if (reveal) rows.get(selected)?.scrollIntoView({block:"nearest"});
-    root.dataset.selected = String(selected); draw();
+    root.dataset.selected = String(selected);
+    edit(entity);
+    draw();
+  }
+  function edit(entity) {
+    editor.hidden = false;
+    const actions = el("div", "toolbar");
+    const copyCoords = button("Copy Coords", () => ctx.run(async () => {
+      await copy(entity.position.join(", "));
+      ctx.toast("Coordinates copied");
+    }));
+    const inspectModel = button("Inspect Model", () => ctx.run(async () => {
+      const query = entity.archetype.replace(/^_0x/i, "0x");
+      const loading = ctx.show("models");
+      const search = ctx.stage.querySelector('input[aria-label="Search models"]');
+      if (search) {
+        search.value = query;
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+        search.focus();
+      }
+      await loading;
+    }));
+    actions.append(el("strong", "", entity.archetype), copyCoords, inspectModel);
+    const controls = el("div", "encode-fields");
+    const feedback = el("div", "notice");
+    feedback.setAttribute("role", "status");
+    const field = (label, value) => {
+      const input = el("input");
+      Object.assign(input, { type: "number", step: "any", required: true, value });
+      input.disabled = !data.editTarget;
+      const wrapper = el("label", "field", label);
+      wrapper.append(input);
+      controls.append(wrapper);
+      return input;
+    };
+    const pos = ["X", "Y", "Z"].map((axis, index) => field("Position " + axis, entity.position[index]));
+    const rot = ["X", "Y", "Z", "W"].map((axis, index) => field("Rotation " + axis, entity.rotation[index]));
+    const scale = [field("Scale XY", entity.scale[0]), field("Scale Z", entity.scale[2])];
+    const lodDist = field("LOD Distance", entity.lodDist);
+    const submit = button("Stage Placement Edit", () => editor.requestSubmit(), "accent");
+    submit.disabled = saving || !data.editTarget;
+    editor.replaceChildren(actions, controls, submit, feedback);
+    editor.onsubmit = (event) => {
+      event.preventDefault();
+      if (!data.editTarget || saving) return;
+      saving = true;
+      submit.disabled = true;
+      feedback.textContent = "";
+      const values = {
+        pos: pos.map((input) => input.valueAsNumber),
+        rot: rot.map((input) => input.valueAsNumber),
+        scale: scale.map((input) => input.valueAsNumber),
+        lodDist: lodDist.valueAsNumber,
+      };
+      life.ready = (async () => {
+        try {
+          await ctx.invoke("studio_stage_placement_edit", {
+            ...data.editTarget, entityIndex: entity.index, archetype: entity.archetype, ...values,
+          });
+          if (life.alive) {
+            entity.position = values.pos;
+            entity.rotation = values.rot;
+            entity.scale = [values.scale[0], ...values.scale];
+            entity.lodDist = values.lodDist;
+            for (const axis of [0, 1, 2]) {
+              min[axis] = Math.min(min[axis], values.pos[axis]);
+              max[axis] = Math.max(max[axis], values.pos[axis]);
+            }
+            fill();
+            ctx.toast("Placement staged");
+          }
+          await ctx.refreshStaged();
+        } catch (e) {
+          if (life.alive) feedback.textContent = String(e.message || e);
+        } finally {
+          saving = false;
+          if (life.alive) editor.querySelector(".accent").disabled = !data.editTarget;
+        }
+      })();
+    };
   }
   function fill() {
     tbody.replaceChildren(); rows = new Map();
@@ -27,6 +109,8 @@ export function mountPlacements(ctx, host, data) {
       row.append(el("td", "", e.archetype), el("td", "mono", e.position.map(n => n.toFixed(2)).join(", ")), el("td", "mono", e.scale.join(" / ")), el("td", "mono", e.lodDist));
       const action = el("td"); action.append(button("Copy Coords", event => { event.stopPropagation(); ctx.run(async () => { await copy(e.position.join(", ")); ctx.toast("Coordinates copied"); }); })); row.append(action);
       row.onclick = () => select(e); row.onkeydown = ev => { if (ev.key === "Enter") select(e); };
+      row.classList.toggle("selected", e.index === selected);
+      row.setAttribute("aria-selected", String(e.index === selected));
       rows.set(e.index,row); tbody.append(row);
     }
     draw();

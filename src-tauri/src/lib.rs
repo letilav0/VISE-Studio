@@ -7,6 +7,7 @@ mod v4;
 mod catalog_data;
 mod v5_anim;
 mod v5_workbench;
+mod v6_addons;
 
 pub use commands::run_self_test;
 pub use state::{APP_NAME, APP_VERSION, GAME_BUILD};
@@ -51,7 +52,16 @@ pub fn run() {
             v3::studio_load_rpf_model_vmesh1,
             v3::studio_inspect_rpf_model,
             v4::studio_load_model_texture_vimg1,
-            v4::studio_parse_zmap_entities,
+            v6_addons::studio_read_editable_placements,
+            v6_addons::studio_preview_addon,
+            v6_addons::studio_stage_custom_weapon,
+            v6_addons::studio_stage_timecycle_preset,
+            v6_addons::studio_stage_modshop_kit,
+            v6_addons::studio_stage_body_prop_script,
+            v6_addons::studio_stage_dgtex_add,
+            v6_addons::studio_stage_dgtex_replace,
+            v6_addons::studio_stage_ztd_texture_replace,
+            v6_addons::studio_stage_placement_edit,
             v3::studio_export_rpf_model_glb,
             v3::studio_list_ztd_textures,
             v3::studio_decode_ztd_texture_vimg1,
