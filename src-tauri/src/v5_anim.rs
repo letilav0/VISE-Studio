@@ -505,8 +505,64 @@ fn mrf_vocab() -> &'static HashMap<u32, &'static str> {
             // VISE smoke identifiers
             "vise_anim_smoke", "static_pose", "wave_test",
         ];
-        let mut map = HashMap::with_capacity(TERMS.len());
+        const EXTRA_TERMS: &str = "
+ActionClip ActionState ActiveLook AdditiveGesture AimAction AimMotion AimSweep AimWeapon AimsweepIntro
+AlignMeleeVehicles AngleBlend AnimClip AnimRequest AnimsceneClip ArmweightLeft ArmweightRight
+BackBase BackGeneric BackHigh BackLow BackMedium BaseClip BasePose BaseSweep BlendClip BlendDirection
+BlendPhase BlendoutTransition BodyBlend CarriedTransition ClipEnter ClipExit ClipExitleft ClipInterrupt
+ClipLoop ClipLow ClipOneshot ClipPhase ClipSm ClipSteering ClipTarget CloseRight ClosedLeft
+Current DefaultFace DefaultGrip DeployClip Disabled DistrictShot DoCapture DoorInteraction DropClip
+EjectClip Enable Enabled EndClip EnterClip EnterClipIn EnterFinished EnterMale EventLooped ExitClip
+ExitMale ExitMotion FacialGeneric FacialOneshot FallAction FallRate FallSm FallState FallingClip
+FallingWeight FbIk FilterBlend FilterId FireVariation FrontBase FrontBrake FrontGeneric FrontHigh
+FrontLow FrontMedium FrontToLeft FrontToRight FullLean FullYaw GenericClip GestureClip GestureRequest
+GetupBlend GetupClip GripAnim GripClip GripRequest GripTransition HasJumploop HasLean HipfireIntro
+HitreactClip HoldPose IdleBlend IdleClip IdleClipIn IdlePhaseIn IdleRate IdleSm IdleTransition
+IkActive IkAim IkHorse ImpactPose InjuredBase InjuredState InjuredVariation InputClip InputPose
+InterruptClip InterruptExit IntroPhase IntroPhaseIn IntroRate IsStrafing JumpClip JumpMotion
+LayerRequest LeanBlend LeanLeft LeanRight LeftBase LeftGeneric LeftGrip LeftHigh LeftLow LeftMedium
+LeftToFront LeftToIdle LefthandClip LefthandPose LegOut LegsWeight LocomotionCarry LongFall
+LookMotiontree LookState LoopClip LoopEject LoopMotion LoopingClip LowClip LowDoor LowLodBase
+LowerbodyClip MeleeImpact MeleeResult MergeAction MotionEnter MotionExit MotionIntro MotionLoop
+MotionState MotionType NoAdditive NoAnim NoClip NoClipExit NoIk NoLean NoLook NoLowerbody NoOneshot
+NoPose NoUpper OnImpact OnSm OneshotBlend OneshotClip OneshotOverride OngroundState OpenLeft
+OpenRight OutroType OverlayClip OverlayOff OverlayOn PanicWeight ParachutePitch Ped1 Ped2 PedState
+PhaseId PhaseOut PhaseOutput PhaseThrottle PlayClip PlayMotion PlayRecover PoseLefthand PoseRighthand
+PostImpact PreImpact RateId ReCoverstate ReStart ReactLook ReactionClip ReferenceClip RelaxPose
+RequestAdditive RequestAlive RequestClip RequestDead RequestFacial RequestOneshot RequestOnground
+RequestOutro RequestRagdoll RequestReact RequestRoll RequestStumble RetargetEnabled RightBase
+RightGeneric RightHigh RightLeg RightLow RightMedium RightToFront RightToIdle RightarmBlend
+RighthandClip RighthandIk RighthandPose RollSm SetClip ShortFall SingleAnim SingleClip SitDown
+SitEnabled SportsBase SportsPhaseIn SportsRateIn StartBase StartFrame StartGeneric StartHigh
+StartIntro StartLow StartMedium StartOutro StartPose StartSm StaticPose StopRequest SubnetworkState
+SweepBlend SweepClip SweepIntro SweepLowHigh SweepRequest SweepStart SweepWeight TargetClip
+TargetState Task TransitionPhase TransitionRequest TransitionState TriggerAction TurnSm UpperbodyClip
+UpperbodyOff UpperbodyOn UseClip UseFrame UseGrip UseHipfire UseMotion Useblend2 UserightGrip
+VehiclePrerender VehicleSteering VerticalWeight VisemeBlend VisemeClip WalkingFwd YawHeight
+YawLean acceleration action additive_on additives aim_0 aim_sm aimweights alive anim_clip anim_on
+anticipate_stop approach base_clip biped blend3 blend4 blendweight brace brake_rear
+ccw clip_enter clip_exit clip_interrupt clip_loop clip_low controller core creature_mammal creatures
+crumple customer cw dancer data deceleration disable dismissive door_end door_start drop_enabled
+eject_enabled enter_idle explosion facial_off facial_on facialidle filter_low flinch flinch_fwd
+flinch_left flinch_right gestures gestures_state gun handsup headlook high
+high_loop hitreact horse idle_loop idle_sm idle_transition idles ik ik_0 impact instances_ambient_up_hold
+inwater layer0_off layer0_on layer1 layer1_off layer1_on layer2_off layer2_on
+layer_on layer_request layers leftfoot lefthand lefthand_run leg_l leg_r legacy loco loop_pressed
+low low_loop male medium mid mid_loop motion_align
+motion_end motion_exit motion_on motion_outro motion_transition neutral_cover_outro_loop
+no_leg no_upper nothing on_merge parachuting playbackrate player reach ready_idle recover_alive
+recover_dead recovered regular relieved reverse_enter reverse_exit reverse_loop right_arm rightfoot
+righthand_run rpg run_left run_right run_start run_stop script secondary_on secondary_transition
+settle shared shl_rh_prop shoot_parachuteclose sit_leg small sn_swim_in_seat snake source state_out
+swapweapon sweep sweep_active sweep_run sweep_walk terrain throttle transition_off transition_on
+transitions turnrate use_upper variation_blend vault_fullbody walk_left walk_right
+walk_start walk_stop work yawsweep_3dir_inputclips
+";
+        let mut map = HashMap::with_capacity(TERMS.len() + 512);
         for &term in TERMS {
+            map.entry(vise_hash::joaat32(term)).or_insert(term);
+        }
+        for term in EXTRA_TERMS.split_whitespace() {
             map.entry(vise_hash::joaat32(term)).or_insert(term);
         }
         map

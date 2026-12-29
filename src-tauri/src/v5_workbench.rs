@@ -484,7 +484,105 @@ fn weapon_class_matches(c: &CatalogEntry, name: &str) -> bool {
     };
     classes.contains(&prefix)
 }
+const WEAPON_BODY_ROLES: &[&str] = &[
+    "frame", "receiver", "body", "ball", "blade", "bottle", "rod",
+];
+const WEAPON_OPTIONAL_ROLES: &[&str] = &[
+    "cheekriser", "follower", "nostock", "railcover", "reflexmount", "scopemount", "suppressor",
+    "mag", "magwell", "clip", "ammo", "sight", "optic", "scope", "muzzle", "grip", "fgrip",
+    "stock", "barrel", "rail", "light", "laser", "flash", "cover", "plate", "handle",
+];
+
+fn weapon_body_role_priority(name: &str) -> Option<usize> {
+    let base = name
+        .strip_suffix("_hi")
+        .or_else(|| name.strip_suffix("+hi"))
+        .or_else(|| name.strip_suffix("_mid"))
+        .unwrap_or(name);
+    let tokens: Vec<&str> = base.split('_').skip(3).collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.iter().any(|t| matches!(*t, "dmg" | "frag") || (t.starts_with('d') && t.len() == 3 && t[1..].bytes().all(|b| b.is_ascii_digit()))) {
+        return None;
+    }
+    for (idx, role) in WEAPON_BODY_ROLES.iter().enumerate() {
+        if tokens.iter().any(|t| t == role) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn weapon_is_default_variant(name: &str) -> bool {
+    let base = name
+        .strip_suffix("_hi")
+        .or_else(|| name.strip_suffix("+hi"))
+        .unwrap_or(name);
+    let last = base.rsplit('_').next().unwrap_or("");
+    last == "01" || last == "01a" || !last.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn upgrade_weapon_proxy_stem(idx: &WorkbenchIndex, stem_name: &str) -> Option<String> {
+    let root = stem_name
+        .strip_suffix("_hi")
+        .or_else(|| stem_name.strip_suffix("+hi"))
+        .or_else(|| stem_name.strip_suffix("_mid"))
+        .unwrap_or(stem_name);
+    let cur_size = idx
+        .by_stem
+        .get(stem_name)
+        .or_else(|| idx.by_stem.get(root))
+        .and_then(|&i| idx.models.get(i))
+        .map(|m| m.hit.size)
+        .unwrap_or(0);
+    // Real monolithic high-poly weapons are > 48 KB; modular weapon roots (w_pi_girardi_01,
+    // w_sports_football_01_hi, etc.) are tiny 10–35 KB skeleton proxy stubs with sibling parts.
+    let prefix = format!("{root}_");
+    let mut best: Option<((usize, bool, bool, std::cmp::Reverse<u64>), String)> = None;
+    for m in &idx.models {
+        if m.hit.category != "weapons" || !matches!(m.hit.ext.as_str(), "zdr" | "zdd" | "zft") {
+            continue;
+        }
+        let s = stem(&m.hit.name);
+        if !s.starts_with(&prefix) {
+            continue;
+        }
+        let is_hi = s.ends_with("_hi") || s.ends_with("+hi");
+        if !is_hi && crate::v4::is_lod_variant(&m.hit.name) {
+            continue;
+        }
+        if let Some(role_pri) = weapon_body_role_priority(&s) {
+            if cur_size < 65_536 || m.hit.size > cur_size.saturating_mul(2) {
+                let score = (role_pri, !is_hi, !weapon_is_default_variant(&s), std::cmp::Reverse(m.hit.size));
+                if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                    best = Some((score, s));
+                }
+            }
+        } else if cur_size < 48_000 && m.hit.size >= 48_000 {
+            let role_pri = WEAPON_BODY_ROLES.len() + usize::from(WEAPON_OPTIONAL_ROLES.iter().any(|r| s.contains(r)));
+            let score = (role_pri, !is_hi, !weapon_is_default_variant(&s), std::cmp::Reverse(m.hit.size));
+            if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                best = Some((score, s));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
 fn link_named_weapon_models(idx: &mut WorkbenchIndex) {
+    // First upgrade any config-resolved weapon proxy stubs (e.g. 28-64 tri skeleton roots)
+    // to their primary high-poly body component (frame/receiver/ball/blade).
+    let existing_keys: Vec<(String, String)> = idx
+        .weapon_models
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (model_key, stem_val) in existing_keys {
+        if let Some(upgraded) = upgrade_weapon_proxy_stem(idx, &stem_val) {
+            idx.weapon_models.insert(model_key, upgraded);
+        }
+    }
     for c in WEAPONS {
         let existing = idx.weapon_models.get(c.model);
         if existing.is_some_and(|s| {
@@ -507,6 +605,12 @@ fn link_named_weapon_models(idx: &mut WorkbenchIndex) {
             "fraggrenade" => keys.push("grenade".into()),
             "flashlight" => keys.push("torch".into()),
             "brassknuckles" => keys.push("knuckle".into()),
+            "coilshocker" => keys.push("shocker".into()),
+            "metaldetector" => keys.push("detector".into()),
+            "aluminumbat" => keys.push("baseballbat".into()),
+            "binocularshightech" => keys.push("binoculars".into()),
+            "minifootball" => keys.push("football".into()),
+            "miniputter" => keys.push("putter".into()),
             _ => {}
         }
         if let Some(s) = existing {
@@ -538,9 +642,9 @@ fn link_named_weapon_models(idx: &mut WorkbenchIndex) {
                     .enumerate()
                     .filter_map(|(i, k)| weapon_match_rank(k, &name).map(|r| (r, i)))
                     .min()?;
-                // Prefer high-detail (_hi/+hi) full weapons over low-LOD stubs, then larger mesh files.
                 let is_hi = name.ends_with("_hi") || name.ends_with("+hi");
                 let is_low_lod = !is_hi && crate::v4::is_lod_variant(&m.hit.name);
+                let body_pri = weapon_body_role_priority(&name);
                 let component = name
                     .split('_')
                     .skip(3)
@@ -549,19 +653,55 @@ fn link_named_weapon_models(idx: &mut WorkbenchIndex) {
                             && s.bytes().any(|b| b.is_ascii_alphabetic())
                             && !s.starts_with("lod")
                     });
+                // Tier 0: primary modular body component (frame/receiver/ball/blade) OR substantial monolithic mesh.
+                // Tier 1: monolithic root (even if small in unit fixtures without body parts).
+                // Tier 2: non-body attachment/slide component.
+                let role_tier = if let Some(pri) = body_pri {
+                    pri
+                } else if !component {
+                    WEAPON_BODY_ROLES.len()
+                } else {
+                    WEAPON_BODY_ROLES.len() + 1
+                };
+                // Prefer high-detail body parts or monolithic meshes over tiny proxy stubs,
+                // while still letting monolithic roots beat non-body attachments when no body part exists.
+                let is_tiny_stub = !component && m.hit.size < 48_000;
+                let has_body = body_pri.is_some();
+                let stub_penalty = is_tiny_stub && !has_body;
                 Some((
-                    (is_low_lod, component, !is_hi, rank, std::cmp::Reverse(m.hit.size)),
+                    (
+                        is_low_lod,
+                        !has_body && component,
+                        stub_penalty,
+                        role_tier,
+                        !is_hi,
+                        !weapon_is_default_variant(&name),
+                        rank,
+                        std::cmp::Reverse(m.hit.size),
+                    ),
                     name,
                 ))
             })
             .collect::<Vec<_>>();
         if let Some((score, name)) = candidates.iter().min_by(|a, b| a.0.cmp(&b.0)) {
-            // Two equally plausible base models are not proof of a specific variant.
-            if !candidates
+            let chosen = if !candidates
                 .iter()
                 .any(|(other, stem)| other == score && stem != name)
             {
-                idx.weapon_models.insert(c.model.into(), name.clone());
+                Some(name.clone())
+            } else {
+                // On exact tie, pick deterministic lexicographically smallest primary _hi stem.
+                candidates
+                    .iter()
+                    .filter(|(other, _)| other == score)
+                    .map(|(_, s)| s.clone())
+                    .min()
+            };
+            if let Some(mut stem_pick) = chosen {
+                if let Some(upgraded) = upgrade_weapon_proxy_stem(idx, &stem_pick) {
+                    stem_pick = upgraded;
+                }
+                idx.weapon_models.insert(c.model.into(), stem_pick);
             }
         }
     }
@@ -2556,6 +2696,26 @@ mod tests {
         assert_eq!(
             idx.weapon_models.get(weapon.model).map(String::as_str),
             Some("w_pi_duke_01")
+        );
+        // When a high-poly primary body component (_frame_01_hi) exists beside a tiny proxy stub,
+        // modular weapon linking must select the real body mesh over the skeleton proxy.
+        idx.models.push(ModelRef {
+            hash: 0,
+            hit: v3::IndexedModel {
+                name: "w_pi_duke_01_frame_01_hi.zft".into(),
+                ext: "zft".into(),
+                category: "weapons".into(),
+                archive_label: "weapons.rpf".into(),
+                archive_chain: vec!["packs.rpf".into(), "weapons.rpf".into()],
+                entry_index: 99,
+                size: 980_000,
+            },
+        });
+        idx.weapon_models.clear();
+        link_named_weapon_models(&mut idx);
+        assert_eq!(
+            idx.weapon_models.get(weapon.model).map(String::as_str),
+            Some("w_pi_duke_01_frame_01_hi")
         );
     }
     #[test]
