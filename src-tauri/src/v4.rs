@@ -18,7 +18,7 @@ use vise_vicerpf::{
 #[derive(Default)]
 pub struct TextureIndex {
     game: Option<PathBuf>,
-    pub keys: HashMap<u64, (String, usize)>,
+    pub keys: HashMap<u64, (String, usize, u32)>,
     indexed: HashSet<String>,
 }
 
@@ -48,6 +48,7 @@ pub struct ModelSubmeshDto {
     pub shader: String,
     pub texture_name: Option<String>,
     pub texture_hash: Option<String>,
+    pub pool_path: Option<String>,
     pub has_resolved_texture: bool,
     pub vertex_count: usize,
     pub triangle_count: usize,
@@ -117,6 +118,7 @@ pub fn submesh_details(ds: &[Drawable], bytes: &[u8], virt: u64) -> Vec<ModelSub
                     .map_or_else(|| format!("shader_{}", g.shader), |h| format!("0x{h:08x}")),
                 texture_name: hash.and_then(|h| names.get(h).map(str::to_owned)),
                 texture_hash: hash.map(|h| format!("0x{h:016x}")),
+                pool_path: None,
                 has_resolved_texture: false,
                 vertex_count: g.positions.len(),
                 triangle_count: g.indices.len() / 3,
@@ -125,11 +127,41 @@ pub fn submesh_details(ds: &[Drawable], bytes: &[u8], virt: u64) -> Vec<ModelSub
     }
     out
 }
+fn quat_rotate(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
+    let norm = q.iter().map(|x| x * x).sum::<f32>();
+    if norm < 1e-12 {
+        return v;
+    }
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let u = [q[0], q[1], q[2]];
+    let uv = cross(u, v);
+    let uuv = cross(u, uv);
+    std::array::from_fn(|i| v[i] + 2.0 * (q[3] * uv[i] + uuv[i]) / norm)
+}
+
 pub fn bone_details(ds: &[Drawable]) -> Vec<BoneDto> {
     let mut out = Vec::new();
     for d in ds {
         let base = out.len();
-        for b in &d.bones {
+        for (i, b) in d.bones.iter().enumerate() {
+            let mut pos = b.translation;
+            let mut parent = b.parent;
+            let mut visited = HashSet::from([i]);
+            while let Some(j) = parent {
+                let Some(ancestor) = d.bones.get(j).filter(|_| visited.insert(j)) else {
+                    break;
+                };
+                let scaled = std::array::from_fn(|k| pos[k] * ancestor.scale[k]);
+                let rotated = quat_rotate(scaled, ancestor.rotation);
+                pos = std::array::from_fn(|k| rotated[k] + ancestor.translation[k]);
+                parent = ancestor.parent;
+            }
             out.push(BoneDto {
                 index: out.len(),
                 name: if b.name.is_empty() {
@@ -137,8 +169,8 @@ pub fn bone_details(ds: &[Drawable]) -> Vec<BoneDto> {
                 } else {
                     b.name.clone()
                 },
-                parent: b.parent.map_or(-1, |p| (base + p) as i32),
-                pos: b.translation,
+                parent: b.parent.filter(|&p| p < d.bones.len() && p != i).map_or(-1, |p| (base + p) as i32),
+                pos,
             });
         }
     }
@@ -257,7 +289,7 @@ fn ensure_index(
         let table = vise_vicerpf::ttpf::Store::open(std::path::Path::new(&path))
             .map_err(|e| format!("{path}: {e:#}"))?;
         for (entry_index, texture) in table.textures.iter().enumerate() {
-            index.keys.entry(texture.hash).or_insert_with(|| (path.clone(), entry_index));
+            index.keys.entry(texture.hash).or_insert_with(|| (path.clone(), entry_index, texture.mips));
         }
     }
     Ok(())
@@ -336,7 +368,7 @@ pub fn load_texture(
         let index = state.model_textures.lock().map_err(|e| e.to_string())?;
         keys.iter().find_map(|k| index.keys.get(k).cloned())
     };
-    if let Some((path, i)) = location {
+    if let Some((path, i, mip_count)) = location {
         let pools = cache.0.lock().map_err(|e| e.to_string())?;
         let pool = pools.get(&path).ok_or("indexed pool was closed")?;
         // Confirm the cached index against the pool's public key lookup.
@@ -350,7 +382,7 @@ pub fn load_texture(
             img.width,
             img.height,
             img.mip_level as u32,
-            1,
+            mip_count.max(u32::from(img.mip_level) + 1),
             &img.format_name,
             &img.rgba,
         ));
@@ -398,8 +430,11 @@ pub fn inspect_model(
             if let Some(t) = t {
                 sub.texture_name = Some(t.name.clone());
             }
-            sub.has_resolved_texture =
-                t.is_some() || keys.iter().any(|k| index.keys.contains_key(k));
+            let location = keys.iter().find_map(|k| index.keys.get(k));
+            sub.pool_path = location.and_then(|(path, _, _)| {
+                vise_ttpf::normalize_pool_rel(path, Some(&session.game)).ok()
+            });
+            sub.has_resolved_texture = t.is_some() || location.is_some();
         }
     }
     Ok(detail)
@@ -773,6 +808,33 @@ pub fn append_real_tests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bones_include_ancestor_scale_rotation_and_translation() {
+        let bone = |parent, translation| model::Bone {
+            name: String::new(),
+            hash: 0,
+            parent,
+            translation,
+            rotation: [0., 0., 0., 1.],
+            scale: [1.; 3],
+            inverse_bind: [0.; 16],
+        };
+        let mut root = bone(None, [10., 3., 1.]);
+        root.rotation = [0., 0., 1., 1.];
+        root.scale = [2., 3., 1.];
+        let drawable = Drawable {
+            name: String::new(),
+            geometries: vec![],
+            diffuse: vec![],
+            bump: vec![],
+            bones: vec![root, bone(Some(0), [1., 0., 0.]), bone(Some(1), [0., 2., 0.])],
+        };
+        let bones = bone_details(&[drawable]);
+        assert_eq!(bones[1].pos, [10., 5., 1.]);
+        assert_eq!(bones[2].pos, [4., 5., 1.]);
+    }
+
     #[test]
     fn placements_accept_attributes_and_pso_text_and_hashes() {
         let xml = r#"<CMapData><entities><Item type="CEntityDef"><archetypeName>prop_palm_01a</archetypeName><position x="12.4" y="-44.2" z="5.1"/><rotation>0 0 0.38 0.92</rotation><scaleXY>2</scaleXY><scaleZ value="3"/><lodDist>150</lodDist></Item></entities></CMapData>"#;

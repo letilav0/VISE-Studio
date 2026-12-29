@@ -22,6 +22,7 @@ pub use bc::{
     BC5_SNORM, BC5_UNORM, BC7_UNORM, BC7_UNORM_SRGB,
 };
 pub use dgtex::{
+    normalize_pool_rel, rgba_to_dgtex_with_mips,
     decode_dgtex_to_rgba, read_dgtex, rgba_to_dgtex, valid_pool_rel, write_dgtex, DgtexFile, ACTION_ADD,
     ACTION_REPLACE, HEAD_BYTES, VERSION,
 };

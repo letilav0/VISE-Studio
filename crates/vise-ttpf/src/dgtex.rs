@@ -25,6 +25,31 @@ pub struct DgtexFile {
     pub data: Vec<u8>,
 }
 
+/// Convert a discovered pool path to the relative ASCII path used by the plugin.
+pub fn normalize_pool_rel(pool_path: &str, game_dir: Option<&std::path::Path>) -> StudioResult<String> {
+    let path = pool_path.replace('/', "\\");
+    let lower = path.to_ascii_lowercase();
+    let root = game_dir.and_then(|dir| dir.to_str()).map(|dir| {
+        let dir = dir.replace('/', "\\").to_ascii_lowercase();
+        let dir = dir.strip_prefix(r"\\?\").unwrap_or(&dir);
+        format!("{}\\", dir.trim_end_matches('\\'))
+    });
+    // Canonical Windows paths may include a verbatim prefix.
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    let lower = lower.strip_prefix(r"\\?\").unwrap_or(&lower);
+    let relative = if let Some(prefix) = root.filter(|root| lower.starts_with(root)) {
+        &path[prefix.len()..]
+    } else if let Some(at) = lower.find("\\data\\ttdb\\").or_else(|| lower.find("\\pack\\")) {
+        &path[at + 1..]
+    } else {
+        &path
+    };
+    if path.split('\\').any(|part| part == "..") || !valid_pool_rel(relative) {
+        return Err(StudioError::invalid_argument("bad pool path for .dgtex"));
+    }
+    Ok(relative.to_owned())
+}
+
 pub fn valid_pool_rel(rel: &str) -> bool {
     if rel.is_empty() || rel.len() > 300 || !rel.is_ascii() {
         return false;
@@ -180,7 +205,26 @@ pub fn decode_dgtex_to_rgba(bytes: &[u8]) -> StudioResult<ImageRgba> {
             file.align
         )));
     }
-    let linear = swizzle::detile_blocks(&file.data, width, height, element, 4, tile)?;
+    let layout = swizzle::layout(width, height, mips.max(1), element, 4, tile)?;
+    if file.data.len() < layout.size {
+        return Err(StudioError::out_of_bounds("truncated texture mip chain"));
+    }
+    let top = &layout.levels[0];
+    let linear = if top.tail {
+        // A small base mip can itself occupy a subrectangle of the shared tail tile.
+        let stride = layout.tile_across as usize * element;
+        let tile_data = swizzle::detile_blocks(
+            &file.data, layout.tile_across, layout.tile_down, element, 1, tile,
+        )?;
+        let mut blocks = Vec::new();
+        for y in top.tile_y..top.tile_y + top.down {
+            let start = y as usize * stride + top.tile_x as usize * element;
+            blocks.extend_from_slice(&tile_data[start..start + top.across as usize * element]);
+        }
+        blocks
+    } else {
+        swizzle::detile_blocks(&file.data[top.offset..], width, height, element, 4, tile)?
+    };
     let mut image = bc::decode_bc_to_rgba(format, width, height, &linear, &file.pool_rel)?;
     image.mip_count = mips.max(1);
     Ok(image)
@@ -197,10 +241,72 @@ pub fn rgba_to_dgtex(
     pool_rel: &str,
     mode: u32,
 ) -> StudioResult<Vec<u8>> {
+    rgba_to_dgtex_with_mips(rgba, width, height, format, action, key, pool_rel, mode, 1)
+}
+
+/// Encode successive box-filtered levels from the uncompressed source.
+pub fn rgba_to_dgtex_with_mips(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: u32,
+    action: u32,
+    key: u64,
+    pool_rel: &str,
+    mode: u32,
+    mips: u32,
+) -> StudioResult<Vec<u8>> {
+    if width.max(height) > 16384 || mode > 511 || mips > width.max(height).checked_ilog2().unwrap_or(0) + 1 {
+        return Err(StudioError::invalid_argument("invalid texture dimensions, mode or mip count"));
+    }
+    let pool_rel = normalize_pool_rel(pool_rel, None)?;
     let element = swizzle::element_bytes(format).ok_or_else(|| StudioError::invalid_argument("unsupported texture format"))?;
-    let blocks = bc::encode_rgba(format, rgba, width, height)?;
     let tile = swizzle::tile_for_mode(mode);
-    let tiled = swizzle::tile_blocks(&blocks, width, height, element, 4, tile)?;
+    let layout = swizzle::layout(width, height, mips, element, 4, tile)?;
+    if layout.size > 32 << 20 {
+        return Err(StudioError::invalid_argument("texture needs more than 32 pieces"));
+    }
+    let mut levels = vec![bc::encode_rgba(format, rgba, width, height)?];
+    let mut pixels = std::borrow::Cow::Borrowed(rgba);
+    let (mut w, mut h) = (width, height);
+    for level in &layout.levels[1..] {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut next = Vec::with_capacity((nw * nh * 4) as usize);
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut sum = [0u32; 4];
+                let mut count = 0;
+                for sy in y * h / nh..(y + 1) * h / nh {
+                    for sx in x * w / nw..(x + 1) * w / nw {
+                        let at = ((sy * w + sx) * 4) as usize;
+                        for c in 0..4 {
+                            sum[c] += pixels[at + c] as u32;
+                        }
+                        count += 1;
+                    }
+                }
+                next.extend(sum.map(|v| ((v + count / 2) / count) as u8));
+            }
+        }
+        pixels = std::borrow::Cow::Owned(next);
+        (w, h) = (nw, nh);
+        let mut blocks = bc::encode_rgba(format, &pixels, w, h)?;
+        // Layout rounds the base block grid up before halving for odd sizes.
+        let stride = level.across as usize * element;
+        if w.div_ceil(4) < level.across {
+            let mut padded = Vec::new();
+            for row in blocks.chunks_exact(w.div_ceil(4) as usize * element) {
+                padded.extend_from_slice(row);
+                padded.extend_from_slice(&row[row.len() - element..]);
+            }
+            blocks = padded;
+        }
+        if h.div_ceil(4) < level.down {
+            blocks.extend_from_within(blocks.len() - stride..);
+        }
+        levels.push(blocks);
+    }
+    let tiled = swizzle::tile_chain(&layout, &levels)?;
     if tiled.len() % 4096 != 0 {
         return Err(StudioError::invalid_argument("tiled payload is not a multiple of 4 KiB"));
     }
@@ -216,14 +322,60 @@ pub fn rgba_to_dgtex(
     if pieces.len() > 32 {
         return Err(StudioError::invalid_argument("texture needs more than 32 pieces"));
     }
-    let record = rds5::pack_descriptor(width, height, 1, format, mode, 0);
+    let record = rds5::pack_descriptor(width, height, mips, format, mode, 0);
     write_dgtex(&DgtexFile {
         action,
         align: tile,
         key,
         record,
         pieces,
-        pool_rel: pool_rel.to_string(),
+        pool_rel,
         data: tiled,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_windows_pools_and_reject_invalid_paths() {
+        let rel = r"data\ttdb\ui\ttdb_ui.ttpf";
+        assert_eq!(normalize_pool_rel(r"F:\gta6\build\data\ttdb\ui\ttdb_ui.ttpf", None).unwrap(), rel);
+        assert_eq!(normalize_pool_rel("data/ttdb/ui/ttdb_ui.ttpf", None).unwrap(), rel);
+        assert_eq!(normalize_pool_rel("F:/gta6/custom/a.ttpf", Some(std::path::Path::new(r"f:\GTA6"))).unwrap(), r"custom\a.ttpf");
+        assert_eq!(normalize_pool_rel("C:/game/pack/a.ttpf", None).unwrap(), r"pack\a.ttpf");
+        for path in ["../pack/a.ttpf", "pack/../a.ttpf", "pack/a:bad", "F:/unknown/a.ttpf", ""] {
+            assert!(normalize_pool_rel(path, None).is_err());
+        }
+    }
+
+    #[test]
+    fn packed_mips_preserve_base_and_filter_the_tail() {
+        for (size, mode) in [(256u32, 0), (128, 2), (16, 0)] {
+            let rgba: Vec<u8> = (0..size * size)
+                .flat_map(|i| {
+                    let value = if (i % size + i / size) % 2 == 0 { 0 } else { 255 };
+                    [value, value, value, 255]
+                })
+                .collect();
+            let mips = size.ilog2() + 1;
+            let bytes = rgba_to_dgtex_with_mips(
+                &rgba, size, size, bc::BC1_UNORM, ACTION_REPLACE, 42, "pack/a.ttpf", mode, mips,
+            ).unwrap();
+            let image = decode_dgtex_to_rgba(&bytes).unwrap();
+            assert_eq!(image.mip_count, mips);
+            assert_eq!(image.rgba, rgba);
+
+            let file = read_dgtex(&bytes).unwrap();
+            let layout = swizzle::layout(size, size, mips, 8, 4, file.align).unwrap();
+            let tile = swizzle::detile_blocks(
+                &file.data, layout.tile_across, layout.tile_down, 8, 1, file.align,
+            ).unwrap();
+            let last = layout.levels.last().unwrap();
+            let at = ((last.tile_y * layout.tile_across + last.tile_x) * 8) as usize;
+            let pixel = bc::decode_bc1_block(tile[at..at + 8].try_into().unwrap())[0];
+            assert!(pixel[..3].iter().all(|&v| (123..=133).contains(&v)));
+        }
+    }
 }

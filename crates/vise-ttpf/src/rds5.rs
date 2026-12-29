@@ -103,8 +103,9 @@ pub fn descriptor_fields(desc: &[u8; 16]) -> (u32, u32, u32, u32, u32, u32, u32,
 }
 
 pub fn pack_descriptor(width: u32, height: u32, mips: u32, format: u32, mode: u32, base_pages: u32) -> [u8; 16] {
-    let mip_low = mips & 7;
-    let mip_high = mips >> 3;
+    // The descriptor sums the two fields. Keep the first seven levels in b.
+    let mip_low = mips.min(7);
+    let mip_high = mips - mip_low;
     let a = (width - 1) & 0x3FFF | (((height - 1) & 0x3FFF) << 14) | ((mip_high & 0xF) << 28);
     let b = mip_low | ((format & 0x7F) << 3) | (0u32 << 10) | (1u32 << 21) | (mode << 23);
     let c = base_pages & 0x1FFFFF;
@@ -113,6 +114,14 @@ pub fn pack_descriptor(width: u32, height: u32, mips: u32, format: u32, mode: u3
     rec[4..8].copy_from_slice(&b.to_le_bytes());
     rec[8..12].copy_from_slice(&c.to_le_bytes());
     rec
+}
+
+#[test]
+fn descriptor_round_trips_mip_counts() {
+    for mips in 1..=15 {
+        let record = pack_descriptor(16384, 256, mips, 71, 2, 1);
+        assert_eq!(descriptor_fields(&record), (16384, 256, mips, 71, 1, 1, 2, Some(4096)));
+    }
 }
 
 fn allocation_size(width: u32, height: u32, mips: u32, format: u32, mode: u32) -> u64 {

@@ -15,7 +15,16 @@ export function mount(ctx, options = {}) {
       options.pool ||
       ctx.state.bootstrap.ttpfPools.find((p) => p.category === "ui") ||
       ctx.state.bootstrap.ttpfPools[0];
-  for (const c of ["All", "UI", "Props", "Peds", "Terrain"]) {
+  const categories = [
+    "All", "UI", "Vehicles", "Weapons", "Peds", "Props", "Terrain",
+    "Interiors", "VFX", "Maps", "Other",
+  ];
+  function poolCategory(pool) {
+    const folder = pool.path.match(/[\\/]data[\\/]ttdb[\\/]([^\\/]+)/i)?.[1];
+    const name = (folder || pool.category || "").toLowerCase();
+    return categories.some((c) => c.toLowerCase() === name) ? name : "other";
+  }
+  for (const c of categories) {
     const b = button(c, () => {
       category = c.toLowerCase();
       pills
@@ -41,7 +50,7 @@ export function mount(ctx, options = {}) {
   function fill() {
     select.replaceChildren();
     for (const pool of ctx.state.bootstrap.ttpfPools.filter(
-      (p) => category === "all" || p.category === category,
+      (p) => category === "all" || poolCategory(p) === category,
     )) {
       const o = el(
         "option",
@@ -62,7 +71,6 @@ export function mount(ctx, options = {}) {
             /textures|packs/i.test(a.name),
           )?.path,
         ].filter(Boolean),
-        filterKind: "texture",
       }),
     ),
     pills,

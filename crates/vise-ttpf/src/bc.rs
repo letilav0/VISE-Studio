@@ -498,6 +498,18 @@ fn farthest_pair(px: &[[u8; 4]; 16], channels: usize, skip: impl Fn(&[u8; 4]) ->
     (a, b)
 }
 
+#[test]
+fn uniform_bc1_keeps_punch_through() {
+    for color in [0, 128, 255] {
+        let mut pixels = [[color, color, color, 255]; 16];
+        pixels[7][3] = 0;
+        let decoded = decode_bc1_block(&encode_bc1_block(&pixels, true));
+        for (actual, expected) in decoded.iter().zip(pixels) {
+            assert_eq!(actual[3], expected[3]);
+        }
+    }
+}
+
 pub fn encode_bc1_block(px: &[[u8; 4]; 16], punch_alpha: bool) -> [u8; 8] {
     let any_trans = punch_alpha && px.iter().any(|p| p[3] < 128);
     let (hi, lo) = farthest_pair(px, 3, |p| punch_alpha && p[3] < 128);
@@ -516,8 +528,6 @@ pub fn encode_bc1_block(px: &[[u8; 4]; 16], punch_alpha: bool) -> [u8; 8] {
         }
     } else if c0 > c1 {
         std::mem::swap(&mut c0, &mut c1);
-    } else if c0 == c1 && c1 > 0 {
-        c1 -= 1;
     }
     let mut block = [0u8; 8];
     block[0..2].copy_from_slice(&c0.to_le_bytes());

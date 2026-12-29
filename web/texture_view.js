@@ -115,11 +115,12 @@ export function mount(ctx) {
     "Choose PNG...",
     () =>
       ctx.run(async () => {
+        const target = selected;
         const path = await ctx.invoke("pick_file", {
           title: "Choose PNG to encode",
           extensions: ["png"],
         });
-        if (path && life.alive) {
+        if (path && life.alive && target === selected) {
           pngPath = path;
           png.textContent = basename(path);
           png.title = path;
@@ -135,7 +136,11 @@ export function mount(ctx) {
   });
   encodeFormat.value = "BC7";
   const pool = el("input");
-  pool.value = isPool ? ctx.asset.path : "";
+  const poolPath = ctx.asset.path.replaceAll("/", "\\");
+  const start = poolPath.search(/(?:^|\\)(?:data\\ttdb|pack)\\/i);
+  pool.value = isPool
+    ? poolPath.slice(Math.max(0, start)).replace(/^\\/, "")
+    : "";
   pool.placeholder = "Target texture pool";
   pool.readOnly = true;
   const key = el("input");
@@ -290,8 +295,20 @@ export function mount(ctx) {
     mip.value = String(img.mip);
     mip.disabled = !isPool;
   }
-  async function selectEntry(entry, mipLevel = 0, reset = true) {
+  function resetReplacement(entry) {
     selected = entry;
+    pngPath = null;
+    png.textContent = "Choose PNG...";
+    png.title = "";
+    encodeError.textContent = "";
+    key.value = entry?.keyHex || "";
+    encodeFormat.value =
+      entry?.formatName?.match(/^BC[1357](?=_|$)/i)?.[0].toUpperCase() || "BC7";
+    image = null;
+    draw();
+  }
+  async function selectEntry(entry, mipLevel = 0, reset = true) {
+    if (entry !== selected) resetReplacement(entry);
     const id = ++decodeSeq;
     entries
       .querySelectorAll(".texture-entry")
@@ -302,7 +319,6 @@ export function mount(ctx) {
         ),
       );
     if (entry) {
-      key.value = entry.keyHex;
       ctx.texture({ ...entry, decodedMip: undefined });
     }
     error.textContent = "";
@@ -362,7 +378,14 @@ export function mount(ctx) {
     } else {
       const a = el("a");
       a.download = ctx.asset.name.replace(/\.[^.]+$/, ".png");
-      a.href = source.toDataURL("image/png");
+      const raw = el("canvas");
+      raw.width = image.width;
+      raw.height = image.height;
+      const context = raw.getContext("2d");
+      const pixels = context.createImageData(image.width, image.height);
+      pixels.data.set(image.rgba);
+      context.putImageData(pixels, 0, 0);
+      a.href = raw.toDataURL("image/png");
       a.click();
       ctx.log("PNG download started");
     }
@@ -504,11 +527,10 @@ export function mount(ctx) {
       if (pageEntries.length) await selectEntry(pageEntries[0]);
       else {
         ++decodeSeq;
-        selected = null;
-        image = null;
+        resetReplacement(null);
+        encodeDrawer.hidden = true;
         exportBtn.disabled = true;
         ctx.texture(null);
-        draw();
         dimensions.textContent = "No matching textures";
       }
     } catch (e) {
