@@ -4,7 +4,8 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
 
 use serde::Serialize;
 use vicerpf_core::exe::Exe;
@@ -26,6 +27,8 @@ const MODEL_EXTS: &[&str] = &["zdr", "zdd", "zft"];
 pub struct RpfSession {
     pub exe: Arc<Exe>,
     pub game: PathBuf,
+    // The session owns the game root and keys. Dropping it retires every chain.
+    archives: Mutex<VecDeque<(Vec<String>, Arc<Archive>)>>,
 }
 
 #[derive(Clone)]
@@ -261,13 +264,27 @@ pub fn set_game_dir(state: &StudioState, path: &Path) -> Result<(), String> {
     if !canon.join("game_scarlett_master.exe").is_file() {
         return Err(format!("game_scarlett_master.exe is not in {}", canon.display()));
     }
-    *state.game_override.lock().map_err(|e| e.to_string())? = Some(canon);
-    *state.session.lock().map_err(|e| e.to_string())? = None;
-    *state.model_index.lock().map_err(|e| e.to_string())? = None;
+    // Workbench construction takes the session and model locks in this order.
+    let mut workbench = state.workbench.lock().map_err(|e| e.to_string())?;
+    let mut root = state.game_override.lock().map_err(|e| e.to_string())?;
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    let mut models = state.model_index.lock().map_err(|e| e.to_string())?;
+    let mut textures = state.model_textures.lock().map_err(|e| e.to_string())?;
+    if let Some(old) = session.take() {
+        old.archives.lock().map_err(|e| e.to_string())?.clear();
+    }
+    *root = Some(canon);
+    *models = None;
+    *textures = Default::default();
+    *workbench = Default::default();
     Ok(())
 }
 
 pub fn session(state: &StudioState, game: &Path) -> Result<Arc<RpfSession>, String> {
+    let root = state.game_override.lock().map_err(|e| e.to_string())?;
+    if root.as_deref().is_some_and(|path| path != game) {
+        return Err("game folder changed".into());
+    }
     let mut slot = state.session.lock().map_err(|e| e.to_string())?;
     if let Some(existing) = slot.as_ref() {
         if existing.game == game {
@@ -279,9 +296,21 @@ pub fn session(state: &StudioState, game: &Path) -> Result<Arc<RpfSession>, Stri
     let built = Arc::new(RpfSession {
         exe: Arc::new(exe),
         game: game.to_path_buf(),
+        archives: Mutex::default(),
     });
     *slot = Some(Arc::clone(&built));
     Ok(built)
+}
+
+fn rpf_entry_count(path: &Path) -> u32 {
+    let mut raw = [0; 0x28];
+    if File::open(path).and_then(|mut file| file.read_exact(&mut raw)).is_err()
+        || (&raw[..4] != b"9FPR" && &raw[..4] != vise_rpf9::MAGIC)
+    {
+        return 0;
+    }
+    // The unencrypted column header stores the count at +0x24.
+    u32::from_le_bytes(raw[0x24..].try_into().unwrap())
 }
 
 pub fn extras(state: &StudioState, game: Option<&Path>) -> BootExtras {
@@ -306,15 +335,7 @@ pub fn extras(state: &StudioState, game: Option<&Path>) -> BootExtras {
     for path in &archives {
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let name = file_name(path);
-        // RPF9 stores the count in the unencrypted fixed header, before the TOC.
-        let mut header = [0u8; 0x40];
-        let entry_count = if size >= 0x40 && File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok()
-            && &header[..4] == b"9FPR"
-        {
-            u32::from_le_bytes(header[0x24..0x28].try_into().unwrap())
-        } else {
-            0
-        };
+        let entry_count = rpf_entry_count(path);
         rpf_archives.push(RpfArchiveDto {
             path: path.display().to_string(),
             name: name.clone(),
@@ -323,20 +344,7 @@ pub fn extras(state: &StudioState, game: Option<&Path>) -> BootExtras {
             category: rpf_category(&name),
         });
     }
-    let pools = list_ttpf(game);
-    let mut ttpf_pools = Vec::new();
-    for path in pools {
-        let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let name = file_name(&path);
-        let texture_count = vise_ttpf::TtpfPool::open(&path).map(|p| p.info().texture_count).unwrap_or(0);
-        ttpf_pools.push(TtpfPoolDto {
-            path: path.display().to_string(),
-            name,
-            category: ttpf_category(&path),
-            file_size,
-            texture_count,
-        });
-    }
+    let ttpf_pools = crate::v4::pool_summaries(state, game);
     let featured_models = if opened.is_some() {
         index_models(state, game, Some("all"), None, 0, 1, None)
             .ok()
@@ -394,7 +402,12 @@ fn featured_from(all: &[IndexedModel]) -> Vec<FeaturedModel> {
 
 pub fn index_models(state: &StudioState, game: &Path, category: Option<&str>, query: Option<&str>, offset: usize, limit: usize, hide_lod_variants: Option<bool>) -> Result<ModelIndexPage, String> {
     let session = session(state, game)?;
+    let current = state.session.lock().map_err(|e| e.to_string())?;
+    if !current.as_ref().is_some_and(|active| Arc::ptr_eq(active, &session)) {
+        return Err("game folder changed".into());
+    }
     let mut cache = state.model_index.lock().map_err(|e| e.to_string())?;
+    drop(current);
     if cache.is_none() {
         *cache = Some(build_model_index(&session));
     }
@@ -695,22 +708,61 @@ fn hit_dto(m: IndexedModel) -> ModelHitDto {
     }
 }
 
+// Archive is not Clone. The workbench requires ownership, but can share the
+// underlying file and reuse the decrypted tables without reopening the chain.
 pub fn open_chain(session: &RpfSession, chain: &[String]) -> Result<(Archive, Vec<String>), String> {
-    if chain.is_empty() {
-        return Err("archiveChain is empty".into());
+    let a = cached_chain(session, chain)?;
+    Ok((owned_archive(&a), chain.to_vec()))
+}
+
+fn owned_archive(a: &Archive) -> Archive {
+    Archive {
+        path: a.path.clone(),
+        src: Arc::clone(&a.src),
+        base: a.base,
+        label: a.label.clone(),
+        header: vicerpf_core::rpf::Header { raw: a.header.raw },
+        entries: a.entries.clone(),
+        columns: a.columns.clone(),
+        len: a.len,
+        toc_chunks: a.toc_chunks.clone(),
+        platform: a.platform,
     }
-    let root = PathBuf::from(&chain[0]);
-    let mut archive = Archive::open(&session.exe, &root).map_err(|e| format!("{e:#}"))?;
-    let names = vise_vicerpf::nameset::bundled();
-    let mut walked = vec![chain[0].clone()];
-    for token in chain.iter().skip(1) {
-        let index = find_entry(&session.exe, names, &archive, token)?;
-        let entry = archive.entries.get(index).ok_or("entry missing")?;
-        let (_, _, file) = entry_names(&session.exe, names, entry);
-        archive = archive.nested(&session.exe, entry, &file).map_err(|e| format!("{e:#}"))?;
-        walked.push(token.clone());
+}
+
+fn cached_chain(session: &RpfSession, chain: &[String]) -> Result<Arc<Archive>, String> {
+    const MAX_ARCHIVES: usize = 8;
+    let root = chain.first().ok_or("archiveChain is empty")?;
+    let mut cache = session.archives.lock().map_err(|e| e.to_string())?;
+    // An exact hit also works for a deep chain whose root was evicted.
+    if let Some(i) = cache.iter().position(|(key, _)| key == chain) {
+        let hit = cache.remove(i).unwrap();
+        let archive = Arc::clone(&hit.1);
+        cache.push_front(hit);
+        return Ok(archive);
     }
-    Ok((archive, walked))
+    let mut parent: Option<Arc<Archive>> = None;
+    for depth in 1..=chain.len() {
+        let prefix = &chain[..depth];
+        let archive = if let Some(i) = cache.iter().position(|(key, _)| key == prefix) {
+            cache.remove(i).unwrap().1
+        } else {
+            let opened = if let Some(ref archive) = parent {
+                let names = vise_vicerpf::nameset::bundled();
+                let i = find_entry(&session.exe, names, archive, &chain[depth - 1])?;
+                let entry = &archive.entries[i];
+                let (_, _, file) = entry_names(&session.exe, names, entry);
+                archive.nested(&session.exe, entry, &file)
+            } else {
+                Archive::open(&session.exe, Path::new(root))
+            };
+            Arc::new(opened.map_err(|e| format!("{e:#}"))?)
+        };
+        cache.push_front((prefix.to_vec(), Arc::clone(&archive)));
+        cache.truncate(MAX_ARCHIVES);
+        parent = Some(archive);
+    }
+    parent.ok_or_else(|| "archiveChain is empty".into())
 }
 
 fn find_entry(exe: &Exe, names: &Names, archive: &Archive, token: &str) -> Result<usize, String> {
@@ -741,7 +793,8 @@ fn find_entry(exe: &Exe, names: &Names, archive: &Archive, token: &str) -> Resul
 }
 
 pub fn tree(session: &RpfSession, chain: &[String], query: Option<&str>, filter_kind: Option<&str>) -> Result<RpfTreeResponse, String> {
-    let (archive, walked) = open_chain(session, chain)?;
+    let archive = cached_chain(session, chain)?;
+    let walked = chain.to_vec();
     let names = vise_vicerpf::nameset::bundled();
     let q = query.unwrap_or("").trim().to_ascii_lowercase();
     let kind_filter = filter_kind.unwrap_or("").trim().to_ascii_lowercase();
@@ -784,7 +837,12 @@ pub fn tree(session: &RpfSession, chain: &[String], query: Option<&str>, filter_
 }
 
 pub fn read_entry(session: &RpfSession, chain: &[String], entry_index: usize) -> Result<(Archive, Entry, Vec<u8>, String, String), String> {
-    let (archive, _) = open_chain(session, chain)?;
+    let (archive, entry, bytes, ext, name) = shared_entry(session, chain, entry_index)?;
+    Ok((owned_archive(&archive), entry, bytes, ext, name))
+}
+
+pub(crate) fn shared_entry(session: &RpfSession, chain: &[String], entry_index: usize) -> Result<(Arc<Archive>, Entry, Vec<u8>, String, String), String> {
+    let archive = cached_chain(session, chain)?;
     let entry = archive.entries.get(entry_index).cloned().ok_or("entry index outside the archive")?;
     let names = vise_vicerpf::nameset::bundled();
     let (_, ext, file) = entry_names(&session.exe, names, &entry);
@@ -794,6 +852,19 @@ pub fn read_entry(session: &RpfSession, chain: &[String], entry_index: usize) ->
 
 pub fn decode_drawables(bytes: &[u8], virt: u64) -> Result<Vec<Drawable>, String> {
     model::drawables(bytes, virt as usize).map_err(|e| format!("{e:#}"))
+}
+
+fn strongest_weights(joints: [u16; 8], weights: [u8; 8]) -> ([u16; 4], [f32; 4]) {
+    let mut order = [0, 1, 2, 3, 4, 5, 6, 7];
+    order.sort_by_key(|&i| std::cmp::Reverse(weights[i]));
+    let top = [order[0], order[1], order[2], order[3]];
+    let sum: f32 = top.iter().map(|&i| f32::from(weights[i])).sum();
+    let normalized = if sum > 0.0 {
+        top.map(|i| f32::from(weights[i]) / sum)
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    };
+    (top.map(|i| joints[i]), normalized)
 }
 
 pub fn mesh_from_drawables(name: &str, ds: &[Drawable]) -> Result<MeshBuffers, String> {
@@ -841,13 +912,9 @@ pub fn mesh_from_drawables(name: &str, ds: &[Drawable]) -> Result<MeshBuffers, S
                 if want_skin {
                     let j = g.joints.get(i).copied().unwrap_or([0; 8]);
                     let w = g.weights.get(i).copied().unwrap_or([0; 8]);
-                    joints.push([j[0], j[1], j[2], j[3]]);
-                    weights.push([
-                        w[0] as f32 / 255.0,
-                        w[1] as f32 / 255.0,
-                        w[2] as f32 / 255.0,
-                        w[3] as f32 / 255.0,
-                    ]);
+                    let (bones, normalized) = strongest_weights(j, w);
+                    joints.push(bones);
+                    weights.push(normalized);
                 }
             }
             for index in &g.indices {
@@ -918,11 +985,20 @@ pub fn detail_of(name: &str, ext: &str, label: &str, size: u64, bytes: &[u8], vi
 }
 
 pub fn document_of(name: &str, ext: &str, bytes: &[u8], virt: u64) -> Result<RpfDocumentDto, String> {
-let dict = Dict(&crate::v4::xml_name);
+    // The PSO writer validates tags against lowercase hashes. A case-sensitive
+    // dictionary hit alone would make its own exported XML fail readback.
+    let writable_name = |hash| crate::v4::xml_name(hash)
+        .filter(|name| vicerpf_core::hash::joaat(name) == hash);
+    let dict = Dict(&writable_name);
     let (format, text, editable) = if bytes.starts_with(b"PSIN") {
-        let parsed = PsinContainer::parse(bytes).map_err(|e| format!("{e:#}"))?;
-        let xml = parsed.dom.as_ref().map(|dom| dom.to_xml(&dict)).unwrap_or_default();
-        ("XML (PSIN)".to_string(), xml, true)
+        let dom = PsinContainer::parse(bytes).ok().and_then(|parsed| parsed.dom);
+        if let Some(dom) = dom.filter(|dom| !dom.nodes.is_empty()) {
+            ("XML (PSIN)".into(), dom.to_xml(&Dict(&crate::v4::xml_name)), true)
+        } else if let Some(xml) = pso::to_xml(bytes, virt, &dict).map_err(|e| format!("{e:#}"))? {
+            ("XML (PSIN)".into(), xml, true)
+        } else {
+            ("PSIN".into(), String::new(), false)
+        }
     } else if let Some(at) = bytes.windows(4).position(|w| w == rbf::MAGIC) {
         let xml = rbf::to_xml(&bytes[at..]).map_err(|e| format!("{e:#}"))?;
         ("XML (RBF0)".into(), xml, true)
@@ -1077,7 +1153,7 @@ fn texture_from_pool(path: &Path, rel_pool: &str, key_hex: &str, png_path: &str)
 }
 
 pub fn stage_model(session: &RpfSession, chain: &[String], entry_index: usize, glb_path: &str) -> Result<StagedChange, String> {
-    let (archive, entry, bytes, _ext, file) = read_entry(session, chain, entry_index)?;
+    let (archive, entry, bytes, _ext, file) = shared_entry(session, chain, entry_index)?;
     let glb_file = commands::canonical_path(Path::new(glb_path))?;
     let glb = fs::read(&glb_file).map_err(|e| e.to_string())?;
     let patched = modeledit::apply(&bytes, entry.virt as usize, &glb).map_err(|e| format!("{e:#}"))?;
@@ -1105,7 +1181,7 @@ pub fn stage_model(session: &RpfSession, chain: &[String], entry_index: usize, g
 }
 
 pub fn stage_xml(session: &RpfSession, chain: &[String], entry_index: usize, xml_text: &str) -> Result<StagedChange, String> {
-    let (_, entry, bytes, _ext, file) = read_entry(session, chain, entry_index)?;
+    let (_, entry, bytes, _ext, file) = shared_entry(session, chain, entry_index)?;
     let mut staged_virt = entry.virt;
     let patched = if bytes.starts_with(rbf::MAGIC) {
         rbf::apply(xml_text).map_err(|e| format!("{e:#}"))?
@@ -1428,20 +1504,20 @@ fn walk_ttpf(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
     }
 }
 
-fn ttpf_category(path: &Path) -> String {
-    let text = path.display().to_string().to_ascii_lowercase();
-    if text.contains("\\ui\\") || text.contains("/ui/") {
-        "ui"
-    } else if text.contains("prop") {
-        "props"
-    } else if text.contains("ped") {
-        "peds"
-    } else if text.contains("terrain") || text.contains("world") {
-        "terrain"
-    } else {
-        "other"
+pub(crate) fn ttpf_category(path: &Path) -> String {
+    let text = path.to_string_lossy().to_ascii_lowercase();
+    let relative = text.rsplit("ttdb").next().unwrap_or(&text);
+    for part in relative.split(['/', '\\', '_', '.', '-']) {
+        match part {
+            "ui" | "vehicles" | "weapons" | "peds" | "props" | "terrain" | "interiors"
+            | "vfx" | "maps" | "lighting" | "graphics" => return part.into(),
+            "ped" => return "peds".into(),
+            "prop" => return "props".into(),
+            "world" => return "terrain".into(),
+            _ => {}
+        }
     }
-    .into()
+    "other".into()
 }
 
 fn rpf_category(name: &str) -> String {
@@ -1515,7 +1591,7 @@ pub fn append_real_tests(lines: &mut Vec<String>, state: &StudioState) -> Result
         if cat == "vehicles" || cat == "weapons" {
             let mut proved = false;
             for model in &page.items {
-                let (_a, entry, bytes, ext, file) = read_entry(&session, &model.archive_chain, model.entry_index)?;
+                let (_a, entry, bytes, ext, file) = shared_entry(&session, &model.archive_chain, model.entry_index)?;
                 let Ok(ds) = decode_drawables(&bytes, entry.virt) else { continue };
                 let Ok(mesh) = mesh_from_drawables(&file, &ds) else { continue };
                 let tris = mesh.indices.len() / 3;
@@ -1579,7 +1655,7 @@ pub fn append_real_tests(lines: &mut Vec<String>, state: &StudioState) -> Result
         }
         let mut last_xml = String::new();
         for (chain, index) in candidates.into_iter().take(80) {
-            let (_ar, ent, bytes, ext, name) = match read_entry(&session, &chain, index) {
+            let (_ar, ent, bytes, ext, name) = match shared_entry(&session, &chain, index) {
                 Ok(v) => v,
                 Err(err) => {
                     last_xml = format!("read {index}: {err}");
@@ -1672,7 +1748,7 @@ pub fn studio_extract_rpf_entry(
 ) -> Result<ExportResult, String> {
     let game = game_from(&state)?;
     let session = session(&state, &game)?;
-    let (_a, _e, bytes, _ext, file) = read_entry(&session, &archive_chain, entry_index)?;
+    let (_a, _e, bytes, _ext, file) = shared_entry(&session, &archive_chain, entry_index)?;
     let dest = save_or_dialog(out_path, "Extract entry", &file, "File", "")?;
     let Some(dest) = dest else {
         return Ok(ExportResult { saved: false, path: None, width: 0, height: 0 });
@@ -1707,7 +1783,7 @@ pub fn studio_load_rpf_model_vmesh1(
 ) -> Result<tauri::ipc::Response, String> {
     let game = game_from(&state)?;
     let session = session(&state, &game)?;
-    let (_a, entry, bytes, _ext, file) = read_entry(&session, &archive_chain, entry_index)?;
+    let (_a, entry, bytes, _ext, file) = shared_entry(&session, &archive_chain, entry_index)?;
     let ds = decode_drawables(&bytes, entry.virt)?;
     let mesh = mesh_from_drawables(&file, &ds)?;
     let packed = mesh.to_vmesh1_bytes_with_submeshes(&crate::v4::submesh_ranges(&ds)).map_err(|e| e.to_string())?;
@@ -1733,9 +1809,11 @@ pub fn studio_export_rpf_model_glb(
 ) -> Result<ExportResult, String> {
     let game = game_from(&state)?;
     let session = session(&state, &game)?;
-    let (_a, entry, bytes, _ext, file) = read_entry(&session, &archive_chain, entry_index)?;
+    let (_a, entry, bytes, _ext, file) = shared_entry(&session, &archive_chain, entry_index)?;
     let ds = decode_drawables(&bytes, entry.virt)?;
-    let glb = glb_bytes(&file, &ds)?;
+    let index = crate::v4::texture_index(&state, &game)?;
+    let glb = model::glb(&file, &ds, &mut |hash| index.png(hash))
+        .map_err(|e| format!("{e:#}"))?;
     let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(&file);
     let dest = save_or_dialog(out_path, "Export glTF", &format!("{stem}.glb"), "glTF", "glb")?;
     let Some(dest) = dest else {
@@ -1758,7 +1836,7 @@ pub fn studio_list_ztd_textures(
 ) -> Result<ZtdInfoDto, String> {
     let game = game_from(&state)?;
     let session = session(&state, &game)?;
-    let (_a, entry, bytes, _ext, file) = read_entry(&session, &archive_chain, entry_index)?;
+    let (_a, entry, bytes, _ext, file) = shared_entry(&session, &archive_chain, entry_index)?;
     ztd_list(&file, session.exe.platform, &bytes, entry.virt)
 }
 
@@ -1771,7 +1849,7 @@ pub fn studio_decode_ztd_texture_vimg1(
 ) -> Result<tauri::ipc::Response, String> {
     let game = game_from(&state)?;
     let session = session(&state, &game)?;
-    let (_a, entry, bytes, _ext, _file) = read_entry(&session, &archive_chain, entry_index)?;
+    let (_a, entry, bytes, _ext, _file) = shared_entry(&session, &archive_chain, entry_index)?;
     let (w, h, format, rgba) = ztd_rgba(session.exe.platform, &bytes, entry.virt, texture_index)?;
     Ok(tauri::ipc::Response::new(commands::pack_vimg1(w, h, 0, 1, &format, &rgba)))
 }
@@ -1786,7 +1864,7 @@ pub fn studio_export_ztd_png(
 ) -> Result<ExportResult, String> {
     let game = game_from(&state)?;
     let session = session(&state, &game)?;
-    let (_a, entry, bytes, _ext, file) = read_entry(&session, &archive_chain, entry_index)?;
+    let (_a, entry, bytes, _ext, file) = shared_entry(&session, &archive_chain, entry_index)?;
     let texs = texture::dictionary(session.exe.platform, &bytes, entry.virt as usize).map_err(|e| format!("{e:#}"))?;
     let tex = texs.get(texture_index).ok_or("texture index outside the dictionary")?;
     let lv0 = texture::level0(tex).map_err(|e| format!("{e:#}"))?;
@@ -1812,7 +1890,7 @@ pub fn studio_read_rpf_xml(
 ) -> Result<RpfDocumentDto, String> {
     let game = game_from(&state)?;
     let session = session(&state, &game)?;
-    let (_a, entry, bytes, ext, file) = read_entry(&session, &archive_chain, entry_index)?;
+    let (_a, entry, bytes, ext, file) = shared_entry(&session, &archive_chain, entry_index)?;
     document_of(&file, &ext, &bytes, entry.virt)
 }
 
@@ -1984,6 +2062,78 @@ pub fn list_runner_mods(runner_path: String) -> Result<Vec<RunnerModItem>, Strin
 #[cfg(test)]
 mod package_tests {
     use super::*;
+
+    #[test]
+    fn all_pool_categories_use_the_ttdb_directory_or_filename() {
+        for category in [
+            "ui", "vehicles", "weapons", "peds", "props", "terrain", "interiors",
+            "vfx", "maps", "lighting", "graphics",
+        ] {
+            let path = format!("data/ttdb/{category}/pool.ttpf");
+            assert_eq!(ttpf_category(Path::new(&path)), category);
+            let filename = format!(r"data\ttdb\ttdb_{}_1_3.ttpf", category.to_uppercase());
+            assert_eq!(ttpf_category(Path::new(&filename)), category);
+        }
+        assert_eq!(ttpf_category(Path::new("data/ttdb/misc/unknown.ttpf")), "other");
+    }
+
+    #[test]
+    fn strongest_four_keep_joint_pairs_and_normalize() {
+        let joints = [10, 11, 12, 13, 14, 15, 16, 17];
+        let (bones, weights) = strongest_weights(joints, [1, 15, 3, 4, 40, 30, 15, 2]);
+        assert_eq!(bones, [14, 15, 11, 16]);
+        assert_eq!(weights, [0.4, 0.3, 0.15, 0.15]);
+        assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert_eq!(strongest_weights(joints, [0; 8]).1, [1., 0., 0., 0.]);
+    }
+
+    #[test]
+    fn changing_game_folder_discards_the_model_and_pool_indexes() {
+        let state = StudioState::new();
+        let dir = std::env::temp_dir().join(format!("vise-game-{}-{}", std::process::id(), new_id()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("game_scarlett_master.exe"), []).unwrap();
+        *state.model_index.lock().unwrap() = Some(Vec::new());
+        let old = crate::v4::texture_index(&state, &dir).unwrap();
+        assert!(Arc::ptr_eq(&old, &crate::v4::texture_index(&state, &dir).unwrap()));
+        set_game_dir(&state, &dir).unwrap();
+        assert!(state.model_index.lock().unwrap().is_none());
+        assert!(state.model_textures.lock().unwrap().game.is_none());
+        assert!(!Arc::ptr_eq(&old, &crate::v4::texture_index(&state, &dir).unwrap()));
+        fs::remove_file(dir.join("game_scarlett_master.exe")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_counts_need_only_the_fixed_prefix() {
+        let path = std::env::temp_dir().join(format!("vise-header-{}-{}", std::process::id(), new_id()));
+        let mut raw = [0; 0x28];
+        raw[..4].copy_from_slice(b"9FPR");
+        raw[0x24..].copy_from_slice(&2078u32.to_le_bytes());
+        fs::write(&path, raw).unwrap();
+        assert_eq!(rpf_entry_count(&path), 2078);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn installed_archives_and_pool_tables_are_reused_until_reset() {
+        let Some(game) = hint_game() else { return };
+        let state = StudioState::new();
+        set_game_dir(&state, &game).unwrap();
+        let active = session(&state, &game).unwrap();
+        let chain = [game.join("common.rpf").display().to_string()];
+        let first = cached_chain(&active, &chain).unwrap();
+        assert!(Arc::ptr_eq(&first, &cached_chain(&active, &chain).unwrap()));
+        let summaries = crate::v4::pool_summaries(&state, &game);
+        assert!(!summaries.is_empty());
+        assert!(summaries.iter().all(|pool| pool.texture_count > 0));
+        let index = crate::v4::texture_index(&state, &game).unwrap();
+        assert!(Arc::ptr_eq(&index, &crate::v4::texture_index(&state, &game).unwrap()));
+        set_game_dir(&state, &game).unwrap();
+        assert!(active.archives.lock().unwrap().is_empty());
+        assert!(state.session.lock().unwrap().is_none());
+        assert!(state.model_textures.lock().unwrap().game.is_none());
+    }
 
     fn staged(path: &str, bytes: &[u8]) -> StagedChange {
         StagedChange {
