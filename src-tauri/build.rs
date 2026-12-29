@@ -27,7 +27,12 @@ fn copy_web_assets(source: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 fn main() {
-    copy_web_assets(Path::new("../web"), Path::new(".frontend-assets"))
+    println!("cargo:rerun-if-changed=../web");
+    let target = Path::new(".frontend-assets");
+    if target.exists() {
+        std::fs::remove_dir_all(target).expect("cleaning desktop web assets");
+    }
+    copy_web_assets(Path::new("../web"), target)
         .expect("copying desktop web assets");
     tauri_build::build()
 }

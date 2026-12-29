@@ -2,7 +2,7 @@
 //! Keys come from the user's `game_scarlett_master.exe` at runtime.
 
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -306,12 +306,12 @@ pub fn extras(state: &StudioState, game: Option<&Path>) -> BootExtras {
     for path in &archives {
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let name = file_name(path);
-        let entry_count = if size > 0 && size < 700_000_000 {
-            opened
-                .as_ref()
-                .and_then(|s| Archive::open(&s.exe, path).ok())
-                .map(|a| a.entries.len() as u32)
-                .unwrap_or(0)
+        // RPF9 stores the count in the unencrypted fixed header, before the TOC.
+        let mut header = [0u8; 0x40];
+        let entry_count = if size >= 0x40 && File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok()
+            && &header[..4] == b"9FPR"
+        {
+            u32::from_le_bytes(header[0x24..0x28].try_into().unwrap())
         } else {
             0
         };
@@ -985,7 +985,7 @@ pub fn ztd_rgba(platform: &'static vicerpf_core::platform::Platform, bytes: &[u8
             .px
             .chunks_exact(2)
             .flat_map(|p| {
-                let v = p[0];
+                let v = p[1];
                 [v, v, v, 255]
             })
             .collect(),
@@ -1000,7 +1000,12 @@ pub fn ztd_rgba(platform: &'static vicerpf_core::platform::Platform, bytes: &[u8
 
 pub fn stage_push(state: &StudioState, item: StagedChange) -> Result<StagedChangeDto, String> {
     let dto = staged_dto(&item);
-    state.staged.lock().map_err(|e| e.to_string())?.push(item);
+    let mut staged = state.staged.lock().map_err(|e| e.to_string())?;
+    if let Some(previous) = staged.iter_mut().find(|old| old.rel_path == item.rel_path) {
+        *previous = item;
+    } else {
+        staged.push(item);
+    }
     Ok(dto)
 }
 
@@ -1019,20 +1024,50 @@ fn staged_dto(item: &StagedChange) -> StagedChangeDto {
     }
 }
 
-pub fn stage_texture(pool_path: &str, key_hex: &str, png_path: &str, format: &str) -> Result<StagedChange, String> {
+fn pool_rel(path: &str, game: Option<&Path>) -> Result<String, String> {
+    let normalized = path.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let rel = if let Some(tail) = game.and_then(|root| Path::new(&normalized).strip_prefix(root).ok()) {
+        tail.to_string_lossy().into_owned()
+    } else if let Some(i) = ["\\pack\\", "\\data\\ttdb\\"].iter().find_map(|part| lower.find(part)) {
+        normalized[i + 1..].to_string()
+    } else {
+        normalized
+    };
+    if !vise_ttpf::valid_pool_rel(&rel) {
+        return Err("expected a game-relative texture pool path".into());
+    }
+    Ok(rel)
+}
+
+pub fn stage_texture(pool_path: &str, key_hex: &str, png_path: &str, _format: &str) -> Result<StagedChange, String> {
+    texture_from_pool(Path::new(pool_path), &pool_rel(pool_path, None)?, key_hex, png_path)
+}
+
+fn texture_from_pool(path: &Path, rel_pool: &str, key_hex: &str, png_path: &str) -> Result<StagedChange, String> {
+    let key = commands::parse_key_hex(key_hex)?;
+    let pool = vise_ttpf::TtpfPool::open(path).map_err(|e| e.to_string())?;
+    let index = pool.find_by_key(key).ok_or("texture key missing from stock pool")?;
+    // The public pool entry omits tiling. Read just its ETPF descriptor.
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut offset = [0; 4];
+    file.seek(SeekFrom::Start(16)).and_then(|_| file.read_exact(&mut offset)).map_err(|e| e.to_string())?;
+    let directory = u64::from(u32::from_le_bytes(offset)) << 8;
+    let mut descriptor = [0; 16];
+    file.seek(SeekFrom::Start(directory + 16 + index as u64 * 16))
+        .and_then(|_| file.read_exact(&mut descriptor)).map_err(|e| e.to_string())?;
+    let (_, _, _, dxgi, _, _, mode, _) = vise_ttpf::descriptor_fields(&descriptor);
     let src = commands::canonical_path(Path::new(png_path))?;
     let image = image::open(&src).map_err(|e| e.to_string())?.to_rgba8();
     let (width, height) = image.dimensions();
-    let dxgi = commands::parse_format(format)?;
-    let key = commands::parse_key_hex(key_hex)?;
-    let bytes = rgba_to_dgtex(&image.into_raw(), width, height, dxgi, ACTION_REPLACE, key, pool_path, 0).map_err(|e| e.to_string())?;
+    let bytes = rgba_to_dgtex(&image.into_raw(), width, height, dxgi, ACTION_REPLACE, key, rel_pool, mode).map_err(|e| e.to_string())?;
     let size_bytes = bytes.len() as u64;
-    let rel = format!("textures/{key_hex}.dgtex");
+    let rel = format!("textures/{key:016X}.dgtex");
     Ok(StagedChange {
         id: new_id(),
         kind: "texture".into(),
         title: format!("{key_hex}.dgtex"),
-        target: pool_path.into(),
+        target: rel_pool.into(),
         source: src.display().to_string(),
         size_bytes,
         rel_path: rel,
@@ -1108,116 +1143,188 @@ pub fn stage_xml(session: &RpfSession, chain: &[String], entry_index: usize, xml
     })
 }
 
-fn nested_rel(chain: &[String], file: &str) -> String {
-    let nested = chain.last().map(|s| s.rsplit(['\\', '/']).next().unwrap_or(s)).unwrap_or("override.rpf");
-    if chain.len() <= 1 {
-        format!("loose/{file}")
-    } else {
-        format!("archives/{nested}")
-    }
+fn is_stream_asset(file: &str) -> bool {
+    let ext = file.rsplit_once('.').map(|(_, ext)| ext).unwrap_or_default();
+    matches!(ext.to_ascii_lowercase().as_str(),
+        "zdr" | "zft" | "ztd" | "zmap" | "ztyp" | "zmt" | "zbn" | "zdd" | "zcd" | "mrf"
+    )
 }
 
-pub fn install(state: &StudioState, session: &RpfSession, runner: &Path, mod_name: &str) -> Result<InstallResultDto, String> {
-    let safe = mod_name.trim().replace(['\\', '/', ':'], "_");
-    if safe.is_empty() {
-        return Err("mod name is empty".into());
+fn nested_rel(chain: &[String], file: &str) -> String {
+    let leaf = file.rsplit(['\\', '/']).next().unwrap_or(file);
+    if is_stream_asset(leaf) {
+        return format!("stream/{leaf}");
     }
-    let mod_dir = runner.join("packages").join(&safe);
-    if mod_dir.starts_with(session.game.as_path()) {
+    // Keep individual entries distinct until all edits to one archive are grouped.
+    format!("{}::{file}", chain.join("::"))
+}
+
+fn validate_mod_id(id: &str) -> Result<(), String> {
+    if id.len() > 64 || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("Use 1 to 64 ASCII letters, digits, underscores or hyphens, starting with a letter or digit.".into());
+    }
+    let lower = id.to_ascii_lowercase();
+    if matches!(lower.as_str(), "lib" | "examples" | "con" | "prn" | "aux" | "nul")
+        || matches!(lower.as_bytes(), [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9'])
+    {
+        return Err("reserved mod ID".into());
+    }
+    Ok(())
+}
+
+type Package = std::collections::BTreeMap<String, Vec<u8>>;
+
+fn add_scripts(files: &mut Package) -> Result<bool, String> {
+    if files.contains_key("scripts/main.luau") {
+        return Ok(true);
+    }
+    let scripts: Vec<_> = files.keys().filter(|path| {
+        path.starts_with("scripts/") && !path.starts_with("scripts/lib/") && path.ends_with(".luau")
+    }).cloned().collect();
+    if scripts.is_empty() {
+        return Ok(false);
+    }
+    let mut main = String::from(r#"local function run(graph)
+    if type(graph) ~= "table" or type(graph.attach) ~= "function" or type(graph.step) ~= "function" then
+        return
+    end
+    local attached = nil
+    vise.on_tick(function(dt)
+        local ok, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
+        if not ok or not vise.native.handle_valid(ped) then
+            attached = nil
+            return
+        end
+        if attached ~= ped then
+            if graph:attach(ped) == false then return end
+            attached = ped
+        end
+        graph:step(dt)
+    end)
+end
+"#);
+    // Package require("@/...") resolves exclusively under scripts/lib.
+    for (index, path) in scripts.iter().enumerate() {
+        let module = format!("studio_{index}");
+        let dest = format!("scripts/lib/{module}.luau");
+        if files.contains_key(&dest) {
+            return Err(format!("dispatcher module conflicts with {dest}"));
+        }
+        let source = files[path].clone();
+        files.insert(dest, source);
+        main.push_str(&format!("run(require(\"@/{module}\"))\n"));
+    }
+    files.insert("scripts/main.luau".into(), main.into_bytes());
+    Ok(true)
+}
+
+fn package_files(state: &StudioState, active: Option<&RpfSession>, id: &str) -> Result<Package, String> {
+    validate_mod_id(id)?;
+    let staged = state.staged.lock().map_err(|e| e.to_string())?.clone();
+    let mut files = Package::new();
+    let mut groups = std::collections::BTreeMap::<Vec<String>, Vec<Change>>::new();
+    for item in staged {
+        let mut rel = item.rel_path.replace('\\', "/");
+        if let Some(job) = item.rebuild {
+            if is_stream_asset(&item.title) {
+                rel = nested_rel(&job.chain, &item.title);
+            } else {
+                groups.entry(job.chain).or_default().push(Change {
+                    name: job.name,
+                    hash32: job.hash32,
+                    ty: job.ty,
+                    bytes: item.bytes,
+                    raw: false,
+                    virt: Some(job.virt),
+                });
+                continue;
+            }
+        } else if let Some(tail) = rel.strip_prefix("loose/").or_else(|| rel.strip_prefix("archives/")) {
+            rel = format!("overrides/{tail}");
+        }
+        if rel.contains(':') || rel.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(format!("invalid package path {rel}"));
+        }
+        if !rel.starts_with("overrides/") && !rel.starts_with("stream/") && matches!(
+            rel.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str(),
+            "meta" | "xml" | "pso" | "ymt" | "rpf"
+        ) {
+            rel = format!("overrides/{rel}");
+        }
+        files.insert(rel, item.bytes);
+    }
+    if !groups.is_empty() {
+        let cached = state.session.lock().map_err(|e| e.to_string())?.clone();
+        let session = active.or(cached.as_deref()).ok_or("open the stock archive before rebuilding")?;
+        for (chain, changes) in groups {
+            let (archive, _) = open_chain(session, &chain)?;
+            let name = file_name(Path::new(&archive.label));
+            if name.eq_ignore_ascii_case("levels.rpf") && chain.len() == 1 {
+                return Err("refusing to rebuild the root levels.rpf".into());
+            }
+            if !name.to_ascii_lowercase().ends_with(".rpf") || name.contains(':') {
+                return Err(format!("invalid archive name {name}"));
+            }
+            let path = format!("overrides/{name}");
+            if files.contains_key(&path) {
+                return Err(format!("conflicting archive overrides for {name}"));
+            }
+            let mut bytes = Vec::new();
+            write::rebuild(&session.exe, &archive, changes, &mut bytes).map_err(|e| format!("{e:#}"))?;
+            files.insert(path, bytes);
+        }
+    }
+    let has_scripts = add_scripts(&mut files)?;
+    let mut manifest = serde_json::json!({
+        "schema": "vise.mod.v1",
+        "id": id,
+        "name": id,
+        "version": "1.0.0",
+        "files": files.keys().collect::<Vec<_>>(),
+    });
+    if has_scripts {
+        manifest["entry"] = "scripts/main.luau".into();
+    }
+    let json = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    if json.len() > 64 * 1024 {
+        return Err("manifest exceeds the 64 KiB runtime limit".into());
+    }
+    files.insert("vise.mod.json".into(), json);
+    Ok(files)
+}
+
+fn install_files(state: &StudioState, active: Option<&RpfSession>, runner: &Path, mod_name: &str) -> Result<InstallResultDto, String> {
+    validate_mod_id(mod_name)?;
+    let mod_dir = runner.join("packages").join(mod_name);
+    if active.is_some_and(|session| mod_dir.starts_with(&session.game)) {
         return Err("refusing to write inside the stock game folder".into());
     }
-    fs::create_dir_all(&mod_dir).map_err(|e| e.to_string())?;
-    let staged = state.staged.lock().map_err(|e| e.to_string())?.clone();
-    let mut groups: Vec<(Vec<String>, Vec<(RebuildJob, Vec<u8>)>)> = Vec::new();
-    let mut loose = Vec::new();
-    for item in &staged {
-        if let Some(job) = &item.rebuild {
-            if let Some(group) = groups.iter_mut().find(|(chain, _)| chain == &job.chain) {
-                group.1.push((job.clone(), item.bytes.clone()));
-            } else {
-                groups.push((job.chain.clone(), vec![(job.clone(), item.bytes.clone())]));
-            }
-        } else {
-            loose.push(item);
-        }
+    let files = package_files(state, active, mod_name)?;
+    for (rel, bytes) in &files {
+        let dest = mod_dir.join(rel);
+        fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+        fs::write(dest, bytes).map_err(|e| e.to_string())?;
     }
-    let mut written = Vec::new();
-    for item in loose {
-        let dest = mod_dir.join(&item.rel_path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(&dest, &item.bytes).map_err(|e| e.to_string())?;
-        written.push(item.rel_path.replace('\\', "/"));
-    }
-    for (chain, edits) in groups {
-        let (archive, _) = open_chain(session, &chain)?;
-        if archive.path.file_name().and_then(|s| s.to_str()) == Some("levels.rpf") && chain.len() == 1 {
-            return Err("refusing to rebuild the root levels.rpf".into());
-        }
-        let changes = edits
-            .iter()
-            .map(|(job, bytes)| Change {
-                name: job.name,
-                hash32: job.hash32,
-                ty: job.ty,
-                bytes: bytes.clone(),
-                raw: false,
-                virt: Some(job.virt),
-            })
-            .collect::<Vec<_>>();
-        write::check(&session.exe, &archive, changes).map_err(|e| format!("{e:#}"))?;
-        let changes = edits
-            .iter()
-            .map(|(job, bytes)| Change {
-                name: job.name,
-                hash32: job.hash32,
-                ty: job.ty,
-                bytes: bytes.clone(),
-                raw: false,
-                virt: Some(job.virt),
-            })
-            .collect::<Vec<_>>();
-        let rel = nested_rel(&chain, "override.rpf");
-        let dest = mod_dir.join(&rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let file = File::create(&dest).map_err(|e| e.to_string())?;
-        let mut out = BufWriter::new(file);
-        write::rebuild(&session.exe, &archive, changes, &mut out).map_err(|e| format!("{e:#}"))?;
-        out.flush().map_err(|e| e.to_string())?;
-        written.push(rel.replace('\\', "/"));
-    }
-    let scripts: Vec<String> = written
-        .iter()
-        .filter(|p| p.ends_with(".luau"))
-        .cloned()
-        .collect();
-    let has_stream = written.iter().any(|p| p.starts_with("stream/"));
-    let manifest = serde_json::json!({
-        "schema": "vise.mod.v1",
-        "id": safe,
-        "name": mod_name,
-        "version": "1.0.0",
-        "scripts": scripts,
-        "stream": if has_stream { serde_json::json!("stream") } else { serde_json::Value::Null },
-        "files": written,
-    });
-    fs::write(mod_dir.join("vise.mod.json"), serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let reload = match crate::commands::devbridge_ping().connected {
-        true => crate::commands::devbridge_reload().unwrap_or_else(|err| err),
-        false => "DevBridge offline".into(),
-    };
     Ok(InstallResultDto {
         mod_dir: mod_dir.display().to_string(),
-        files: written.len() + 1,
-        reload,
+        files: files.len(),
+        reload: String::new(),
     })
 }
 
+pub fn install(state: &StudioState, session: &RpfSession, runner: &Path, mod_name: &str) -> Result<InstallResultDto, String> {
+    let mut result = install_files(state, Some(session), runner, mod_name)?;
+    result.reload = match crate::commands::devbridge_ping().connected {
+        true => crate::commands::devbridge_reload().unwrap_or_else(|err| err),
+        false => "DevBridge offline".into(),
+    };
+    Ok(result)
+}
+
 pub fn export_zip(state: &StudioState, mod_name: &str, out: &Path) -> Result<u64, String> {
-    let staged = state.staged.lock().map_err(|e| e.to_string())?.clone();
+    let files = package_files(state, None, mod_name)?;
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1226,22 +1333,10 @@ pub fn export_zip(state: &StudioState, mod_name: &str, out: &Path) -> Result<u64
     let file = File::create(out).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    let mut names = Vec::new();
-    for item in &staged {
-        let name = item.rel_path.replace('\\', "/");
-        zip.start_file(&name, opts).map_err(|e| e.to_string())?;
-        zip.write_all(&item.bytes).map_err(|e| e.to_string())?;
-        names.push(name);
+    for (rel, bytes) in files {
+        zip.start_file(format!("{mod_name}/{rel}"), opts).map_err(|e| e.to_string())?;
+        zip.write_all(&bytes).map_err(|e| e.to_string())?;
     }
-    let manifest = serde_json::json!({
-        "schema": "vise.mod.v1",
-        "id": mod_name,
-        "name": mod_name,
-        "version": "1.0.0",
-        "files": names,
-    });
-    zip.start_file("vise.mod.json", opts).map_err(|e| e.to_string())?;
-    zip.write_all(&serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     zip.finish().map_err(|e| e.to_string())?;
     Ok(fs::metadata(out).map(|m| m.len()).unwrap_or(0))
 }
@@ -1251,9 +1346,9 @@ pub fn glb_bytes(name: &str, ds: &[Drawable]) -> Result<Vec<u8>, String> {
 }
 
 fn new_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    format!("stg-{n}")
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("stg-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 pub(crate) fn entry_names(exe: &Exe, names: &Names, entry: &Entry) -> (String, String, String) {
@@ -1729,7 +1824,13 @@ pub fn studio_stage_texture_replace(
     format: String,
     state: tauri::State<'_, StudioState>,
 ) -> Result<StagedChangeDto, String> {
-    let item = stage_texture(&pool_path, &key_hex, &png_path, &format)?;
+    let item = if let Ok(game) = game_from(&state) {
+        let rel = pool_rel(&pool_path, Some(&game))?;
+        let path = game.join(&pool_path);
+        texture_from_pool(&path, &rel, &key_hex, &png_path)?
+    } else {
+        stage_texture(&pool_path, &key_hex, &png_path, &format)?
+    };
     stage_push(&state, item)
 }
 
@@ -1782,6 +1883,7 @@ pub fn studio_install_staged(
     mod_name: String,
     state: tauri::State<'_, StudioState>,
 ) -> Result<InstallResultDto, String> {
+    validate_mod_id(&mod_name)?;
     let game = game_from(&state)?;
     let session = session(&state, &game)?;
     install(&state, &session, Path::new(&runner_path), &mod_name)
@@ -1793,6 +1895,7 @@ pub fn studio_export_staged_zip(
     out_path: Option<String>,
     state: tauri::State<'_, StudioState>,
 ) -> Result<ExportResult, String> {
+    validate_mod_id(&mod_name)?;
     let dest = save_or_dialog(out_path, "Export mod zip", &format!("{mod_name}.zip"), "Zip", "zip")?;
     let Some(dest) = dest else {
         return Ok(ExportResult { saved: false, path: None, width: 0, height: 0 });
@@ -1839,6 +1942,9 @@ pub fn list_runner_mods(runner_path: String) -> Result<Vec<RunnerModItem>, Strin
                 continue;
             }
             let dir_name = file_name(&path);
+            if dir_name.starts_with('.') {
+                continue;
+            }
             let manifest_path = path.join("vise.mod.json");
             let has_manifest = manifest_path.is_file();
             let (mut name, mut version, mut file_count) = (dir_name.clone(), String::new(), 0usize);
@@ -1873,4 +1979,136 @@ pub fn list_runner_mods(runner_path: String) -> Result<Vec<RunnerModItem>, Strin
     }
     items.sort_by(|a, b| a.kind.cmp(&b.kind).reverse().then(a.name.cmp(&b.name)));
     Ok(items)
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::*;
+
+    fn staged(path: &str, bytes: &[u8]) -> StagedChange {
+        StagedChange {
+            id: new_id(),
+            kind: "script".into(),
+            title: file_name(Path::new(path)),
+            target: path.into(),
+            source: "test".into(),
+            size_bytes: bytes.len() as u64,
+            rel_path: path.into(),
+            bytes: bytes.to_vec(),
+            rebuild: None,
+        }
+    }
+
+    #[test]
+    fn package_ids_are_bounded_and_portable() {
+        for id in ["", "..", "a..b", "-test", "_test", "lib", "EXAMPLES", "Con", "Prn", "aux",
+                   "nul", "com1", "LPT9", "a/b", "a b", "?", &"x".repeat(65)] {
+            assert!(validate_mod_id(id).is_err(), "{id}");
+        }
+        for id in ["my-vise-mod", "0_ok", "com10", &"x".repeat(64)] {
+            assert!(validate_mod_id(id).is_ok(), "{id}");
+        }
+    }
+
+    #[test]
+    fn pool_paths_preserve_pack_and_drop_the_game_root() {
+        assert_eq!(pool_rel(r"F:\gta6\other\data\ttdb\ui\ttdb_ui.ttpf", None).unwrap(),
+                   r"data\ttdb\ui\ttdb_ui.ttpf");
+        assert_eq!(pool_rel("F:/gta6/pack/one/data/ttdb/ui/a.ttpf", None).unwrap(),
+                   r"pack\one\data\ttdb\ui\a.ttpf");
+        assert!(pool_rel(r"..\a.ttpf", None).is_err());
+    }
+
+    #[test]
+    fn staging_replaces_in_place_and_uses_unique_ids() {
+        let state = StudioState::new();
+        let first = stage_push(&state, staged("scripts/a.luau", b"old")).unwrap();
+        let second = stage_push(&state, staged("scripts/b.luau", b"other")).unwrap();
+        let latest = stage_push(&state, staged("scripts/a.luau", b"new")).unwrap();
+        assert_ne!(first.id, latest.id);
+        let queue = state.staged.lock().unwrap();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].bytes, b"new");
+        assert_eq!(queue[1].id, second.id);
+    }
+
+    #[test]
+    fn explicit_entry_and_asset_only_packages() {
+        let state = StudioState::new();
+        stage_push(&state, staged("textures/a.dgtex", b"asset")).unwrap();
+        let files = package_files(&state, None, "demo").unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&files["vise.mod.json"]).unwrap();
+        assert!(manifest.get("entry").is_none());
+        stage_push(&state, staged("scripts/main.luau", b"print(1)")).unwrap();
+        stage_push(&state, staged("scripts/a.luau", b"print(2)")).unwrap();
+        let files = package_files(&state, None, "demo").unwrap();
+        assert_eq!(files["scripts/main.luau"], b"print(1)");
+        assert_eq!(files.len(), 4);
+    }
+
+    #[test]
+    fn stream_paths_use_the_entry_leaf_and_meta_edits_stay_distinct() {
+        let chain = vec!["levels.rpf".into(), "#2".into()];
+        for ext in ["zdr", "zft", "ztd", "zmap", "ztyp", "zmt", "zbn", "zdd", "zcd", "mrf"] {
+            assert_eq!(nested_rel(&chain, &format!("dir/car.{ext}")), format!("stream/car.{ext}"));
+        }
+        assert_ne!(nested_rel(&chain, "one.meta"), nested_rel(&chain, "two.meta"));
+    }
+
+    #[test]
+    fn install_and_zip_share_runtime_layout() {
+        let state = StudioState::new();
+        let mut model = staged("archives/vehicles.rpf", b"patched");
+        model.title = "cars/comet.zft".into();
+        model.rebuild = Some(RebuildJob {
+            chain: vec!["missing.rpf".into()],
+            entry_index: 0,
+            name: 1,
+            hash32: None,
+            ty: None,
+            virt: 0,
+        });
+        stage_push(&state, model).unwrap();
+        stage_push(&state, staged("loose/data/a.xml", b"<a/>")).unwrap();
+        stage_push(&state, staged("scripts/a.luau", b"return graph")).unwrap();
+        stage_push(&state, staged("scripts/b.luau", b"print(2)")).unwrap();
+        stage_push(&state, staged("scripts/b.luau", b"print(3)")).unwrap();
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(".vise-{}-{}", std::process::id(), new_id()));
+        let zip_path = root.join("demo.zip");
+        assert!(install_files(&state, None, &root, "..").is_err());
+        assert!(export_zip(&state, "aux", &zip_path).is_err());
+        fs::create_dir_all(root.join("packages/.disabled")).unwrap();
+        fs::create_dir_all(root.join("packages/.scratch")).unwrap();
+        let result = install_files(&state, None, &root, "demo").unwrap();
+        assert_eq!(list_runner_mods(root.display().to_string()).unwrap().len(), 1);
+        let dir = root.join("packages/demo");
+        assert_eq!(fs::read(dir.join("stream/comet.zft")).unwrap(), b"patched");
+        assert_eq!(fs::read(dir.join("overrides/data/a.xml")).unwrap(), b"<a/>");
+        assert!(!dir.join("archives").exists() && !dir.join("loose").exists());
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("vise.mod.json")).unwrap()).unwrap();
+        assert_eq!(manifest["entry"], "scripts/main.luau");
+        assert_eq!(manifest["schema"], "vise.mod.v1");
+        assert_eq!(manifest["id"], "demo");
+        assert!(manifest.get("stream").is_none());
+        let main = fs::read_to_string(dir.join("scripts/main.luau")).unwrap();
+        assert_eq!(main.matches("run(require(").count(), 2);
+        assert!(main.contains("graph:attach") && main.contains("graph:step") && main.contains("vise.on_tick"));
+
+        export_zip(&state, "demo", &zip_path).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(zip.len(), result.files);
+        let mut seen = std::collections::HashSet::new();
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index).unwrap();
+            assert!(seen.insert(entry.name().to_owned()));
+            let rel = entry.name().strip_prefix("demo/").unwrap().to_owned();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, fs::read(dir.join(rel)).unwrap());
+        }
+        assert!(seen.contains("demo/vise.mod.json"));
+        drop(zip);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -18,7 +18,7 @@ export function mount(ctx, options = {}) {
   };
   content.append(
     el("div", "eyebrow", "MOD BUILDER"),
-    el("h1", "", "Build something unboring."),
+    el("h1", "", "Package your VISE mod."),
     el(
       "p",
       "home-status",
@@ -43,9 +43,10 @@ export function mount(ctx, options = {}) {
   let busy = false;
   async function build(zip) {
     const r = ctx.runner();
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(name.value)) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name.value) ||
+        /^(lib|examples|con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(name.value)) {
       feedback.textContent =
-        "Use a mod name with letters, numbers, hyphens or underscores.";
+        "Use 1–64 ASCII letters, digits, hyphens or underscores. Start with a letter or digit and avoid reserved names.";
       return;
     }
     busy = true;
@@ -119,7 +120,7 @@ export function mount(ctx, options = {}) {
     } else {
       const header = el("div", "head-line");
       header.append(
-        el("h2", "", `${ctx.state.staged.length} staged changes`),
+        el("h2", "", `${ctx.state.staged.length} staged change${ctx.state.staged.length === 1 ? "" : "s"}`),
         button("Clear All", () =>
           ctx.run(async () => {
             ctx.state.staged = await ctx.invoke("studio_clear_staged");
@@ -138,7 +139,7 @@ export function mount(ctx, options = {}) {
             "span",
             "kind-chip" + (c.kind === "anim" ? " is-addon" : ""),
             c.kind === "anim"
-              ? c.target.endsWith(".mrf")
+              ? /\.mrf$/i.test(c.target)
                 ? "MRF ADD-ON"
                 : "ZCD ADD-ON"
               : c.kind === "script"
@@ -146,7 +147,7 @@ export function mount(ctx, options = {}) {
                 : c.kind === "texture"
                   ? "DGTEX"
                   : c.kind === "model"
-                    ? "GLB"
+                    ? "MODEL"
                     : "XML",
           ),
           text,
@@ -186,7 +187,7 @@ export function mount(ctx, options = {}) {
         const meta = [
           m.kind === "package" ? "Package" : null,
           m.version ? `v${m.version}` : null,
-          `${m.fileCount || 0} files`,
+          `${m.fileCount || 0} file${m.fileCount === 1 ? "" : "s"}`,
         ]
           .filter(Boolean)
           .join(" \u00b7 ");
