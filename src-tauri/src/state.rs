@@ -34,14 +34,18 @@ impl Default for DevBridgeConfig {
 }
 
 /// Cached RDS5 pools. Keyed by canonical absolute path.
+#[derive(Clone)]
 pub struct TtpfCache(
-    pub Mutex<HashMap<String, vise_ttpf::TtpfPool>>,
-    pub Mutex<HashMap<String, Vec<String>>>,
+    pub Arc<Mutex<HashMap<String, vise_ttpf::TtpfPool>>>,
+    pub Arc<Mutex<HashMap<String, Vec<String>>>>,
 );
 
 impl TtpfCache {
     pub fn new() -> Self {
-        Self(Mutex::new(HashMap::new()), Mutex::new(HashMap::new()))
+        Self(
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+        )
     }
 }
 

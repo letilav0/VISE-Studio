@@ -69,13 +69,15 @@ export function mount(ctx, options = {}) {
         b.setAttribute("aria-pressed", String(b === tab));
       if (id === "pose") {
         sim = false;
+        cancelAnimationFrame(raf);
+        raf = 0;
         simulate.textContent = "Simulate";
         simulate.setAttribute("aria-pressed", "false");
         pose.activate();
       } else {
         inspect();
         frameGraph();
-        ctx.run(sync);
+        if (live) ctx.run(sync);
       }
     });
     tab.setAttribute("aria-pressed", String(id === mode));
@@ -177,6 +179,11 @@ export function mount(ctx, options = {}) {
       elapsed = 0;
       last = performance.now();
       draw();
+      if (sim && !raf) raf = requestAnimationFrame(tick);
+      if (!sim && raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
     }),
     liveBtn = button(
       "Live DevBridge",
@@ -307,6 +314,7 @@ export function mount(ctx, options = {}) {
     return text.length > 28 ? text.slice(0, 26) + "…" : text;
   }
   function ensureMarkers() {
+    if (edges.querySelector("defs")) return;
     const defs = document.createElementNS(edges.namespaceURI, "defs");
     for (const [id, fill] of [
       ["edge-arrow", "var(--fg-3)"],
@@ -328,10 +336,12 @@ export function mount(ctx, options = {}) {
     }
     edges.append(defs);
   }
+  const edgeGroup = document.createElementNS(edges.namespaceURI, "g");
+  ensureMarkers();
+  edges.append(edgeGroup);
   function wires() {
-    edges.replaceChildren();
+    edgeGroup.replaceChildren();
     edgeLabels.replaceChildren();
-    ensureMarkers();
     const pairCount = new Map();
     for (const t of graph.transitions) {
       const a =
@@ -379,9 +389,20 @@ export function mount(ctx, options = {}) {
       path.onkeydown = (e) => {
         if (e.key === "Enter") path.onclick();
       };
-      edges.append(path);
+      edgeGroup.append(path);
       const summary = edgeSummary(t);
       if (summary) {
+        // Estimate bounding box without calling getBBox() to avoid forced synchronous SVG reflows during drag.
+        const estW = summary.length * 6.5,
+          estH = 14,
+          bx = midX - estW * 0.5,
+          by = midY - estH;
+        const obstacles = [...graph.states, ...(a.id ? [] : [a])].filter(
+          (s) => bx < s.x + 212 && bx + estW > s.x - 8,
+        );
+        if (obstacles.some((s) => by < s.y + 102 && by + estH > s.y - 6)) {
+          midY = Math.min(...obstacles.map((s) => s.y)) - 10 - dupIdx * 14;
+        }
         const label = document.createElementNS(edges.namespaceURI, "text");
         label.setAttribute("x", String(Math.round(midX)));
         label.setAttribute("y", String(Math.round(midY)));
@@ -391,13 +412,6 @@ export function mount(ctx, options = {}) {
         label.textContent = summary;
         label.onclick = path.onclick;
         edgeLabels.append(label);
-        const box = label.getBBox();
-        const obstacles = [...graph.states, ...(a.id ? [] : [a])].filter((s) =>
-          box.x < s.x + 212 && box.x + box.width > s.x - 8);
-        if (obstacles.some((s) => box.y < s.y + 102 && box.y + box.height > s.y - 6)) {
-          midY = Math.min(...obstacles.map((s) => s.y)) - 10 - dupIdx * 14;
-          label.setAttribute("y", String(midY));
-        }
       }
     }
   }
@@ -494,6 +508,30 @@ export function mount(ctx, options = {}) {
       cards.append(card);
     }
   }
+  let dragRaf = 0;
+  let pendingMove = null;
+  function flushDrag() {
+    dragRaf = 0;
+    const e = pendingMove;
+    pendingMove = null;
+    if (!e || !drag) return;
+    if (drag.s) {
+      drag.s.x = Math.max(0, drag.ox + (e.clientX - drag.x) / zoom);
+      drag.s.y = Math.max(0, drag.oy + (e.clientY - drag.y) / zoom);
+      const card =
+        drag.card ||
+        cards.querySelector(`[data-state="${CSS.escape(drag.s.id)}"]`);
+      drag.card = card;
+      if (card) {
+        card.style.left = drag.s.x + "px";
+        card.style.top = drag.s.y + "px";
+      }
+      wires();
+    } else {
+      pan = [drag.ox + e.clientX - drag.x, drag.oy + e.clientY - drag.y];
+      transform();
+    }
+  }
   life.on(window, "pointermove", (e) => {
     if (port) {
       const source = graph.states.find((s) => s.id === port),
@@ -514,23 +552,15 @@ export function mount(ctx, options = {}) {
       }
     }
     if (!drag) return;
-    if (drag.s) {
-      drag.s.x = Math.max(0, drag.ox + (e.clientX - drag.x) / zoom);
-      drag.s.y = Math.max(0, drag.oy + (e.clientY - drag.y) / zoom);
-      const card = cards.querySelector(
-        `[data-state="${CSS.escape(drag.s.id)}"]`,
-      );
-      if (card) {
-        card.style.left = drag.s.x + "px";
-        card.style.top = drag.s.y + "px";
-      }
-      wires();
-    } else {
-      pan = [drag.ox + e.clientX - drag.x, drag.oy + e.clientY - drag.y];
-      transform();
-    }
+    pendingMove = e;
+    if (!dragRaf) dragRaf = requestAnimationFrame(flushDrag);
   });
   life.on(window, "pointerup", () => {
+    if (dragRaf) {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = 0;
+    }
+    if (pendingMove) flushDrag();
     if (drag) {
       drag = null;
       draw();
@@ -1311,7 +1341,8 @@ export function mount(ctx, options = {}) {
       progress.value = blendDuration ? 1 - blend / blendDuration : 1;
       root.dataset.activeState = active;
     }
-    raf = requestAnimationFrame(tick);
+    if (sim && life.alive) raf = requestAnimationFrame(tick);
+    else raf = 0;
   }
   async function sync() {
     if (!life.alive || mode !== "graph" || liveBusy) return;
@@ -1360,14 +1391,16 @@ export function mount(ctx, options = {}) {
       liveBusy = false;
     }
   }
-  const poll = setInterval(() => ctx.run(sync), 1500);
-  raf = requestAnimationFrame(tick);
+  const poll = setInterval(() => {
+    if (live && mode === "graph") ctx.run(sync);
+  }, 1500);
   life.add(() => {
     ++seq;
     ++assetSeq;
     clearTimeout(searchTimer);
     clearInterval(poll);
     cancelAnimationFrame(raf);
+    cancelAnimationFrame(dragRaf);
   });
   life.ready = ctx.run(async () => {
     const [data] = await Promise.all([

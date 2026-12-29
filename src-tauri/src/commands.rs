@@ -1052,12 +1052,17 @@ pub fn read_file_hex(path: String, offset: u64, length: usize) -> Result<HexPage
 }
 
 #[tauri::command]
-pub fn open_ttpf_pool(path: String, cache: State<'_, TtpfCache>) -> Result<TtpfPoolInfoDto, String> {
-    with_pool(&cache, &path, |pool| Ok(pool_info_dto(&pool.info())))
+pub async fn open_ttpf_pool(path: String, cache: State<'_, TtpfCache>) -> Result<TtpfPoolInfoDto, String> {
+    let cache = cache.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_pool(&cache, &path, |pool| Ok(pool_info_dto(&pool.info())))
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn list_ttpf_entries(
+pub async fn list_ttpf_entries(
     path: String,
     offset: usize,
     limit: usize,
@@ -1065,29 +1070,34 @@ pub fn list_ttpf_entries(
     format_filter: Option<String>,
     cache: State<'_, TtpfCache>,
 ) -> Result<TtpfEntryPage, String> {
-    with_pool(&cache, &path, |pool| {
-        let mut cached = cache.1.lock().map_err(lock_err)?;
-        let formats = cached.entry(pool.info().path).or_insert_with(|| {
-            let (_, all) = pool.list_entries(0, usize::MAX, None, None);
-            let mut names: Vec<_> = all.into_iter().map(|entry| entry.format_name).collect();
-            names.sort();
-            names.dedup();
-            names
-        });
-        let (total, page) = pool.list_entries(
-            offset,
-            limit,
-            query.as_deref(),
-            format_filter.as_deref(),
-        );
-        Ok(TtpfEntryPage {
-            total,
-            offset,
-            limit,
-            formats: formats.clone(),
-            entries: page.iter().map(entry_dto).collect(),
+    let cache = cache.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_pool(&cache, &path, |pool| {
+            let mut cached = cache.1.lock().map_err(lock_err)?;
+            let formats = cached.entry(pool.info().path).or_insert_with(|| {
+                let (_, all) = pool.list_entries(0, usize::MAX, None, None);
+                let mut names: Vec<_> = all.into_iter().map(|entry| entry.format_name).collect();
+                names.sort();
+                names.dedup();
+                names
+            });
+            let (total, page) = pool.list_entries(
+                offset,
+                limit,
+                query.as_deref(),
+                format_filter.as_deref(),
+            );
+            Ok(TtpfEntryPage {
+                total,
+                offset,
+                limit,
+                formats: formats.clone(),
+                entries: page.iter().map(entry_dto).collect(),
+            })
         })
     })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 pub(crate) fn pack_vimg1(width: u32, height: u32, mip_level: u32, mip_count: u32, format: &str, rgba: &[u8]) -> Vec<u8> {
@@ -1106,28 +1116,32 @@ pub(crate) fn pack_vimg1(width: u32, height: u32, mip_level: u32, mip_count: u32
 }
 
 #[tauri::command]
-pub fn decode_ttpf_entry_vimg1(
+pub async fn decode_ttpf_entry_vimg1(
     path: String,
     index: usize,
     mip_level: Option<u8>,
     max_dim: Option<u32>,
     cache: State<'_, TtpfCache>,
 ) -> Result<tauri::ipc::Response, String> {
-    let decoded = with_pool(&cache, &path, |pool| {
-        let info = pool.list_entries(index, 1, None, None);
-        let mip_count = info.1.first().map(|e| e.mip_count).unwrap_or(1);
-        let image = pool.decode_rgba(index, mip_level, max_dim).map_err(e)?;
-        Ok((image, mip_count))
-    })?;
-    let (image, mip_count) = decoded;
-    let bytes = pack_vimg1(
-        image.width,
-        image.height,
-        u32::from(image.mip_level),
-        u32::from(mip_count),
-        &image.format_name,
-        &image.rgba,
-    );
+    let cache = cache.inner().clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let (image, mip_count) = with_pool(&cache, &path, |pool| {
+            let info = pool.list_entries(index, 1, None, None);
+            let mip_count = info.1.first().map(|e| e.mip_count).unwrap_or(1);
+            let image = pool.decode_rgba(index, mip_level, max_dim).map_err(e)?;
+            Ok((image, mip_count))
+        })?;
+        Ok::<_, String>(pack_vimg1(
+            image.width,
+            image.height,
+            u32::from(image.mip_level),
+            u32::from(mip_count),
+            &image.format_name,
+            &image.rgba,
+        ))
+    })
+    .await
+    .map_err(|err| err.to_string())??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -1456,28 +1470,44 @@ pub mod bridge_ipc {
 
     #[tauri::command]
     pub async fn devbridge_ping(state: State<'_, StudioState>, runner_root: Option<String>) -> Result<DevBridgeStatus, String> {
-        Ok(ping_bridge(active_devbridge_settings(&state, runner_root.as_deref())))
+        let settings = active_devbridge_settings(&state, runner_root.as_deref());
+        tauri::async_runtime::spawn_blocking(move || ping_bridge(settings))
+            .await
+            .map_err(|err| err.to_string())
     }
 
     #[tauri::command]
     pub async fn devbridge_reload(state: State<'_, StudioState>, runner_root: Option<String>) -> Result<String, String> {
-        active_devbridge_settings(&state, runner_root.as_deref()).reload().map_err(e)
+        let settings = active_devbridge_settings(&state, runner_root.as_deref());
+        tauri::async_runtime::spawn_blocking(move || settings.reload().map_err(e))
+            .await
+            .map_err(|err| err.to_string())?
     }
 }
 
 #[tauri::command]
 pub async fn studio_devbridge_logs(state: State<'_, StudioState>, limit: Option<usize>, runner_root: Option<String>) -> Result<serde_json::Value, String> {
-    active_devbridge_settings(&state, runner_root.as_deref()).get_logs(limit.unwrap_or(200)).map_err(e)
+    let settings = active_devbridge_settings(&state, runner_root.as_deref());
+    let cap = limit.unwrap_or(200);
+    tauri::async_runtime::spawn_blocking(move || settings.get_logs(cap).map_err(e))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
 pub async fn studio_devbridge_perf(state: State<'_, StudioState>, runner_root: Option<String>) -> Result<serde_json::Value, String> {
-    active_devbridge_settings(&state, runner_root.as_deref()).get_perf().map_err(e)
+    let settings = active_devbridge_settings(&state, runner_root.as_deref());
+    tauri::async_runtime::spawn_blocking(move || settings.get_perf().map_err(e))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
 pub async fn studio_devbridge_eval(state: State<'_, StudioState>, code: String, runner_root: Option<String>) -> Result<String, String> {
-    active_devbridge_settings(&state, runner_root.as_deref()).eval_luau(&code).map_err(e)
+    let settings = active_devbridge_settings(&state, runner_root.as_deref());
+    tauri::async_runtime::spawn_blocking(move || settings.eval_luau(&code).map_err(e))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 pub fn run_self_test() -> Result<String, String> {

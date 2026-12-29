@@ -298,7 +298,7 @@ fn asset_page(
     })
 }
 #[tauri::command]
-pub fn studio_index_anim_assets(
+pub async fn studio_index_anim_assets(
     kind: Option<String>,
     query: Option<String>,
     offset: usize,
@@ -306,41 +306,45 @@ pub fn studio_index_anim_assets(
     state: tauri::State<'_, StudioState>,
 ) -> Result<AnimAssetPage, String> {
     let game = v3::game_from(&state)?;
-    let key = game.canonicalize().map_err(|e| e.to_string())?;
-    let mut cache = ASSETS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .map_err(|e| e.to_string())?;
-    if !cache.contains_key(&key) {
-        let session = v3::session(&state, &game)?;
-        let root = game.join("anim.rpf");
-        let mut items = Vec::new();
-        scan_archive(
-            &session,
-            &[root.to_string_lossy().into_owned()],
-            "anim.rpf",
-            0,
-            &mut items,
-        )?;
-        items.sort_by_cached_key(|a| {
-            let stem = Path::new(&a.name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            let is_hex_hash = stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit());
-            (
-                is_hex_hash,
-                std::cmp::Reverse(if a.ext == "mrf" { a.size } else { 0 }),
-                a.name.to_ascii_lowercase(),
-                a.archive_label.clone(),
-                a.entry_index,
-            )
-        });
-        cache.insert(key.clone(), Arc::new(AssetIndex::new(items)));
-    }
-    let items = Arc::clone(cache.get(&key).ok_or("animation cache missing")?);
-    drop(cache);
-    asset_page(&items, kind.as_deref(), query.as_deref(), offset, limit)
+    let session = v3::session(&state, &game)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = game.canonicalize().map_err(|e| e.to_string())?;
+        let mut cache = ASSETS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .map_err(|e| e.to_string())?;
+        if !cache.contains_key(&key) {
+            let root = game.join("anim.rpf");
+            let mut items = Vec::new();
+            scan_archive(
+                &session,
+                &[root.to_string_lossy().into_owned()],
+                "anim.rpf",
+                0,
+                &mut items,
+            )?;
+            items.sort_by_cached_key(|a| {
+                let stem = Path::new(&a.name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let is_hex_hash = stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+                (
+                    is_hex_hash,
+                    std::cmp::Reverse(if a.ext == "mrf" { a.size } else { 0 }),
+                    a.name.to_ascii_lowercase(),
+                    a.archive_label.clone(),
+                    a.entry_index,
+                )
+            });
+            cache.insert(key.clone(), Arc::new(AssetIndex::new(items)));
+        }
+        let items = Arc::clone(cache.get(&key).ok_or("animation cache missing")?);
+        drop(cache);
+        asset_page(&items, kind.as_deref(), query.as_deref(), offset, limit)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 fn local_bytes(path: &str, ext: &str) -> Result<(String, Vec<u8>), String> {
     let p = Path::new(path);
@@ -373,14 +377,13 @@ fn local_bytes(path: &str, ext: &str) -> Result<(String, Vec<u8>), String> {
         bytes,
     ))
 }
-fn rpf_bytes(
-    state: &StudioState,
+fn rpf_bytes_with_session(
+    session: &Arc<v3::RpfSession>,
     chain: &[String],
     index: usize,
     ext: &str,
 ) -> Result<(String, Vec<u8>), String> {
-    let session = v3::session(state, &v3::game_from(state)?)?;
-    let tree = v3::tree(&session, chain, None, None)?;
+    let tree = v3::tree(session, chain, None, None)?;
     let entry = tree
         .entries
         .iter()
@@ -389,7 +392,7 @@ fn rpf_bytes(
     if !entry.ext.eq_ignore_ascii_case(ext) || entry.size > MAX_FILE as u64 {
         return Err(format!("expected .{ext} entry no larger than 16 MiB"));
     }
-    let (_, entry, mut bytes, actual_ext, name) = v3::read_entry(&session, chain, index)?;
+    let (_, entry, mut bytes, actual_ext, name) = v3::read_entry(session, chain, index)?;
     if !actual_ext.eq_ignore_ascii_case(ext) || bytes.len() > MAX_FILE {
         return Err("invalid animation entry or size".into());
     }
@@ -402,6 +405,15 @@ fn rpf_bytes(
         bytes = vise_rsc8::pack_uncompressed(0x41, &bytes[..split], &bytes[split..]);
     }
     Ok((name, bytes))
+}
+fn rpf_bytes(
+    state: &StudioState,
+    chain: &[String],
+    index: usize,
+    ext: &str,
+) -> Result<(String, Vec<u8>), String> {
+    let session = v3::session(state, &v3::game_from(state)?)?;
+    rpf_bytes_with_session(&session, chain, index, ext)
 }
 fn zcd_dto(name: String, bytes: &[u8]) -> Result<ZcdInspectDto, String> {
     let parsed = vise_clip::inspect_zcd(bytes, &name).map_err(|e| e.to_string())?;
@@ -425,13 +437,19 @@ fn zcd_dto(name: String, bytes: &[u8]) -> Result<ZcdInspectDto, String> {
     })
 }
 #[tauri::command]
-pub fn studio_inspect_rpf_zcd(
+pub async fn studio_inspect_rpf_zcd(
     archive_chain: Vec<String>,
     entry_index: usize,
     state: tauri::State<'_, StudioState>,
 ) -> Result<ZcdInspectDto, String> {
-    let (name, bytes) = rpf_bytes(&state, &archive_chain, entry_index, "zcd")?;
-    zcd_dto(name, &bytes)
+    let game = v3::game_from(&state)?;
+    let session = v3::session(&state, &game)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (name, bytes) = rpf_bytes_with_session(&session, &archive_chain, entry_index, "zcd")?;
+        zcd_dto(name, &bytes)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 #[tauri::command]
 pub fn studio_inspect_local_zcd(path: String) -> Result<ZcdInspectDto, String> {
@@ -1148,14 +1166,20 @@ fn mrf_dto(name: String, bytes: &[u8], dict_name: Option<String>) -> Result<MrfI
     })
 }
 #[tauri::command]
-pub fn studio_inspect_rpf_mrf(
+pub async fn studio_inspect_rpf_mrf(
     archive_chain: Vec<String>,
     entry_index: usize,
     dict_name: Option<String>,
     state: tauri::State<'_, StudioState>,
 ) -> Result<MrfInspectDto, String> {
-    let (name, bytes) = rpf_bytes(&state, &archive_chain, entry_index, "mrf")?;
-    mrf_dto(name, &bytes, dict_name)
+    let game = v3::game_from(&state)?;
+    let session = v3::session(&state, &game)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (name, bytes) = rpf_bytes_with_session(&session, &archive_chain, entry_index, "mrf")?;
+        mrf_dto(name, &bytes, dict_name)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 #[tauri::command]
 pub fn studio_inspect_local_mrf(
@@ -2387,11 +2411,14 @@ fn live_sync(
     }
 }
 #[tauri::command]
-pub fn studio_anim_live_sync(action: String, payload: Value, state: tauri::State<'_, StudioState>) -> Result<Value, String> {
+pub async fn studio_anim_live_sync(action: String, payload: Value, state: tauri::State<'_, StudioState>) -> Result<Value, String> {
     let settings = crate::commands::active_devbridge_settings(&state, None);
     let host = if settings.host == "::1" { "[::1]" } else { &settings.host };
     let origin = bridge_origin(&format!("http://{host}:{}", settings.port))?;
-    live_sync(&action, payload, &origin, settings.token.as_deref().unwrap_or_default())
+    let token = settings.token.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || live_sync(&action, payload, &origin, &token))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[cfg(test)]
