@@ -1,0 +1,8 @@
+/target/
+/src-tauri/target/
+/src-tauri/.frontend-assets/
+/web/artifacts/
+node_modules/
+*.log
+.DS_Store
+Thumbs.db

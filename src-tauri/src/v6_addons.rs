@@ -356,7 +356,7 @@ fn build_modshop(req: &ModshopKitRequest) -> Result<(String, String)> {
     ))
 }
 
-const BODY_PROP: &str = include_str!("../../../../scripts/lib/body_prop.luau");
+const BODY_PROP: &str = include_str!("../assets/body_prop.luau");
 
 fn build_body_prop(req: &BodyPropRequest) -> Result<(String, String)> {
     let model = texture_key(&req.model)?.reference();
