@@ -1683,7 +1683,7 @@ kbd {
   font-size: 10px;
 }
 .game-configs {
-  padding: 12px 0 18px;
+  padding: 16px 22px 18px;
 }
 .game-configs h2 {
   margin: 6px 0 12px;
@@ -1692,15 +1692,18 @@ kbd {
 .config-quick-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 8px;
+  gap: 10px;
   max-height: 280px;
   overflow-y: auto;
+  overflow-x: hidden;
   padding-right: 4px;
 }
 .config-quick {
   display: block;
   text-align: left;
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 10px 12px;
   border: 1px solid var(--line);
   margin: 0;
@@ -1709,10 +1712,18 @@ kbd {
 .config-quick strong,
 .config-quick small {
   display: block;
+  max-width: 100%;
+}
+.config-quick strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
 }
 .config-quick small {
-  line-height: 1.6;
-  margin-top: 5px;
+  line-height: 1.5;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
 }
 .config-visual {
   min-height: 0;

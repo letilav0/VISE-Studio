@@ -425,7 +425,7 @@ layout(location=0) in vec3 position;layout(location=1) in vec3 normal;layout(loc
       compile(
         gl.FRAGMENT_SHADER,
         `#version 300 es
-precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform vec3 paintTint;uniform float usePaint;uniform float opacity;uniform int lit;uniform bool textured;uniform sampler2D diffuse;out vec4 result;void main(){vec4 base=textured?texture(diffuse,texcoord):vec4(color,1.0);if(base.a<.08)discard;vec3 nn=normalize(gl_FrontFacing?n:-n);vec3 keyL=normalize(vec3(.55,-.65,.95));vec3 fillL=normalize(vec3(-.7,.45,.35));vec3 rimL=normalize(vec3(-.2,.85,.45));float diff=max(dot(nn,keyL),0.0)*.72+max(dot(nn,fillL),0.0)*.30+max(dot(nn,rimL),0.0)*.20;float spec=pow(max(dot(nn,normalize(keyL+normalize(vec3(0.0,-1.0,.4)))),0.0),24.0)*.22;vec3 albedo=textured?max(base.rgb,vec3(.085,.088,.105)):base.rgb;float mx=max(base.r,max(base.g,base.b));float mn=min(base.r,min(base.g,base.b));float sat=mx>0.001?(mx-mn)/mx:0.0;float pMask=usePaint*(1.0-smoothstep(0.14,0.38,sat))*smoothstep(0.16,0.42,mx);albedo=textured?mix(albedo,albedo*paintTint,pMask):albedo;vec3 shaded=albedo*(.38+diff)+vec3(spec);result=vec4(lit==2?nn*.5+.5:lit==1?shaded:base.rgb,base.a*opacity);}`,
+precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform vec3 paintTint;uniform float usePaint;uniform float opacity;uniform int lit;uniform bool textured;uniform sampler2D diffuse;out vec4 result;void main(){vec4 base=textured?texture(diffuse,texcoord):vec4(color,1.0);if(base.a<.08)discard;vec3 nn=normalize(gl_FrontFacing?n:-n);vec3 keyL=normalize(vec3(.55,-.65,.95));vec3 fillL=normalize(vec3(-.7,.45,.35));vec3 rimL=normalize(vec3(-.2,.85,.45));float diff=max(dot(nn,keyL),0.0)*.72+max(dot(nn,fillL),0.0)*.30+max(dot(nn,rimL),0.0)*.20;float spec=pow(max(dot(nn,normalize(keyL+normalize(vec3(0.0,-1.0,.4)))),0.0),usePaint>.5?42.0:24.0)*(usePaint>.5?.42:.22);vec3 albedo=textured?max(base.rgb,vec3(.085,.088,.105)):base.rgb;float mx=max(base.r,max(base.g,base.b));float mn=min(base.r,min(base.g,base.b));float sat=mx>0.001?(mx-mn)/mx:0.0;float pMask=usePaint*(textured?(1.0-smoothstep(0.14,0.38,sat))*smoothstep(0.16,0.42,mx):1.0);albedo=mix(albedo,albedo*paintTint,pMask);vec3 shaded=albedo*(.38+diff)+vec3(spec);result=vec4(lit==2?nn*.5+.5:lit==1?shaded:base.rgb,base.a*opacity);}`,
       ),
     );
     gl.linkProgram(program);
@@ -582,11 +582,18 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform vec3
       );
       const textured =
         !ghost && mode.value === "Textured" && !!part.texture && !!mesh.uvs;
+      const paintable =
+        !ghost &&
+        usePaint > 0 &&
+        (mode.value === "Textured" || mode.value === "Lit Clay") &&
+        !/glass|window|windscreen|tire|tyre|wheel|rim|interior|badge|decal|light|lamp/i.test(
+          `${part.name || ""} ${part.material || ""}`,
+        );
       gl.uniform1i(
         gl.getUniformLocation(program, "textured"),
         textured ? 1 : 0,
       );
-      gl.uniform1f(usePaintLoc, textured ? usePaint : 0);
+      gl.uniform1f(usePaintLoc, paintable ? 1 : 0);
       if (textured) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, part.texture);
