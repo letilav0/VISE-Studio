@@ -109,6 +109,7 @@ pub struct ModelSubmeshDto {
     pub index: usize,
     pub name: String,
     pub shader: String,
+    pub material_role: String,
     pub texture_name: Option<String>,
     pub texture_hash: Option<String>,
     pub pool_path: Option<String>,
@@ -140,7 +141,87 @@ fn diffuse(d: &Drawable, shader: usize) -> Option<u64> {
         .get(shader)
         .copied()
         .flatten()
-        .filter(|h| *h != model::NO_TEXTURE)
+        .filter(|h| *h != model::NO_TEXTURE && *h != model::WHITE_BASE_TEXTURE)
+}
+
+fn classify_shader_role(hash: Option<u32>, resolved_name: Option<&str>) -> &'static str {
+    if let Some(h) = hash {
+        match h {
+            0x476a_c73a | 0x4aa3_8282 | 0x412d_a645 => return "paint",
+            0xfa9c_c069 => return "glass",
+            0x3892_06d1 => return "alpha",
+            0xbd71_bdbf => return "wipermask",
+            0x03b2_7476 => return "reflector",
+            _ => {}
+        }
+    }
+    if let Some(name) = resolved_name {
+        let lo = name.to_ascii_lowercase();
+        if lo.contains("wipermask") {
+            return "wipermask";
+        }
+        if lo.contains("glass") {
+            return "glass";
+        }
+        if lo.contains("reflector") || lo.contains("light") || lo.contains("emissive") {
+            return "reflector";
+        }
+        if lo.contains("alpha") || lo.contains("decal") || lo.contains("badge") {
+            return "alpha";
+        }
+        if lo.contains("tire") || lo.contains("tyre") || lo.contains("rubber") {
+            return "tire";
+        }
+        if lo.contains("chrome") {
+            return "chrome";
+        }
+        if lo.contains("vehicle") && (lo.contains("paint") || lo.contains("2lyr") || lo == "standard_vehicle") {
+            return "paint";
+        }
+    }
+    "standard"
+}
+
+fn runtime_shader_names(game: &Path, exe: &vicerpf_core::exe::Exe) -> &'static HashMap<u32, String> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::sync::Mutex<Option<(PathBuf, &'static HashMap<u32, String>)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((ref cached_game, map)) = *guard {
+        if cached_game == game {
+            return map;
+        }
+    }
+    let mut map = HashMap::new();
+    let shaders_path = game.join("shaders.rpf");
+    if let Ok(arch) = vicerpf_core::rpf::Archive::open(exe, &shaders_path) {
+        for e in &arch.entries {
+            if let Ok(bytes) = arch.read(exe, e) {
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                        let start = i;
+                        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        if (4..=64).contains(&(i - start)) {
+                            if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+                                if s.contains('_') {
+                                    let h = vicerpf_core::hash::joaat(s);
+                                    map.entry(h).or_insert_with(|| s.to_owned());
+                                }
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    let leaked: &'static HashMap<u32, String> = Box::leak(Box::new(map));
+    *guard = Some((game.to_path_buf(), leaked));
+    leaked
 }
 pub fn submesh_ranges(ds: &[Drawable]) -> Vec<Submesh> {
     let mut out = Vec::new();
@@ -172,13 +253,16 @@ pub fn submesh_details(ds: &[Drawable], bytes: &[u8], virt: u64) -> Vec<ModelSub
                 continue;
             }
             let hash = diffuse(d, g.shader);
+            let sh_u32 = shaders.get(di).and_then(|s| s.get(g.shader)).copied();
+            let mut role = classify_shader_role(sh_u32, None);
+            if role == "paint" && hash.is_some() {
+                role = "standard";
+            }
             out.push(ModelSubmeshDto {
                 index: out.len(),
                 name: geometry_name(d, di, gi),
-                shader: shaders
-                    .get(di)
-                    .and_then(|s| s.get(g.shader))
-                    .map_or_else(|| format!("shader_{}", g.shader), |h| format!("0x{h:08x}")),
+                shader: sh_u32.map_or_else(|| format!("shader_{}", g.shader), |h| format!("0x{h:08x}")),
+                material_role: role.into(),
                 texture_name: hash.and_then(|h| names.get(h).map(str::to_owned)),
                 texture_hash: hash.map(|h| format!("0x{h:016x}")),
                 pool_path: None,
@@ -448,7 +532,20 @@ pub fn inspect_model(
             }
         }
     }
+    let shader_dict = runtime_shader_names(&session.game, &session.exe);
     for sub in &mut detail.submeshes {
+        if let Some(sh_hex) = sub.shader.strip_prefix("0x") {
+            if let Ok(sh_u32) = u32::from_str_radix(sh_hex, 16) {
+                if let Some(resolved) = shader_dict.get(&sh_u32) {
+                    let mut role = classify_shader_role(Some(sh_u32), Some(resolved));
+                    if role == "paint" && sub.texture_hash.is_some() {
+                        role = "standard";
+                    }
+                    sub.material_role = role.into();
+                    sub.shader = format!("{resolved} (0x{sh_u32:08x})");
+                }
+            }
+        }
         if let Some(key) = &sub.texture_hash {
             let keys = texture_keys(key);
             let t = local.iter().find(|t| matches_texture(t, key, &keys));
@@ -527,6 +624,10 @@ const CONFIG_NAMES: &[&str] = &[
     "WeaponFlags", "RecoilShakeAmplitude", "AccuracySpread", "CPedModelInfo__InitDataList",
     "CPedModelInfo__InitData", "PedType", "Personality", "MovementClipSet", "VoiceGroup",
     "timecycle", "cycle", "region", "weather", "modifier", "strength", "range",
+    // Top-frequency verified .zas animscene schema keys
+    "Clip", "Duration", "Invert", "Layer", "Mode", "Mood", "Motion", "Optional", "Phase",
+    "Properties", "Rate", "Sections", "Stance", "Tag", "Weight", "action", "events",
+    "states", "transitions",
 ];
 
 // Root tags and domain fields from docs/re-deep/common-xml-schemas-1.0.2.1.json.

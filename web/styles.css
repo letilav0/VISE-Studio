@@ -2383,6 +2383,16 @@ kbd {
   background: transparent;
   cursor: pointer;
 }
+.paint-finish {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+  background: var(--bg-input);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+}
 .viewport-loading {
   position: absolute;
   inset: 14px auto auto 14px;

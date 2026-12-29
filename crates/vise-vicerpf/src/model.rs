@@ -35,10 +35,19 @@ use std::path::{Path, PathBuf};
 
 /// joaat("DiffuseTex"): the shader parameter of the base colour map.
 const DIFFUSE: u32 = 0xC8E8_C282;
+/// joaat("Lyr0DiffuseTex"): primary layer diffuse map on RAGE9 2-layer vehicle shaders.
+const LYR0_DIFFUSE: u32 = 0x3463_94EA;
+/// joaat("Lyr1DiffuseTex"): secondary layer diffuse map on RAGE9 2-layer vehicle shaders.
+const LYR1_DIFFUSE: u32 = 0x7D4F_12E2;
 /// joaat("BumpTex"): the normal map's.
 const BUMP: u32 = 0x1E77_BF4C;
+/// joaat("Lyr0NormalTex") / joaat("Lyr1NormalTex"): layered normal maps on RAGE9 vehicle shaders.
+const LYR0_NORMAL: u32 = 0x84C6_9350;
+const LYR1_NORMAL: u32 = 0x58B6_E707;
 /// The texture hash a shader names for "no texture" (docs/FORMAT.md, "Models").
 pub const NO_TEXTURE: u64 = 0x5D7A_3A87_CC19_967D;
+/// Built-in solid-white basecoat placeholder used on unpainted 2-layer vehicle paint bodies.
+pub const WHITE_BASE_TEXTURE: u64 = 0x7916_10A0_6308_95EB;
 
 #[derive(Clone)]
 pub struct Geometry {
@@ -143,7 +152,13 @@ pub fn drawables(d: &[u8], virt: usize) -> Result<Vec<Drawable>> {
         let Some(models) = r.v(o + 0x50).and_then(|l| r.models(l)) else { continue };
         let sg = r.u64(o + 0x10)?;
         let (diffuse, bump) = match r.v(o + 0x10) {
-            Some(sg) => (shaders(&r, sg, DIFFUSE)?, shaders(&r, sg, BUMP)?.into_iter().map(|h| h.filter(|&h| h != NO_TEXTURE)).collect()),
+            Some(sg) => (
+                shaders_any(&r, sg, &[DIFFUSE, LYR0_DIFFUSE, LYR1_DIFFUSE])?,
+                shaders_any(&r, sg, &[BUMP, LYR0_NORMAL, LYR1_NORMAL])?
+                    .into_iter()
+                    .map(|h| h.filter(|&h| h != NO_TEXTURE && h != WHITE_BASE_TEXTURE))
+                    .collect(),
+            ),
             None if sg == 0 => first_shaders.clone().unwrap_or_default(),
             None => continue,
         };
@@ -364,9 +379,10 @@ pub fn shader_names(d: &[u8], virt: usize) -> Result<Vec<Vec<u32>>> {
     Ok(out)
 }
 
-/// Per shader of the shader group at `sg`, the hash of its texture for the parameter `param` (DIFFUSE, BUMP):
-/// `NO_TEXTURE` for the parameter without a texture (the skin shaders of ped heads), None for a shader without it.
-fn shaders(r: &R, sg: usize, param: u32) -> Result<Vec<Option<u64>>> {
+/// Per shader of the shader group at `sg`, resolves the first real texture hash matching any
+/// parameter in `params` (e.g. DiffuseTex -> Lyr0DiffuseTex -> Lyr1DiffuseTex on RAGE9 2-layer
+/// vehicle shaders), preferring actual textures over `NO_TEXTURE` and `WHITE_BASE_TEXTURE`.
+fn shaders_any(r: &R, sg: usize, params_priority: &[u32]) -> Result<Vec<Option<u64>>> {
     let (Some(a), n) = (r.v(sg + 0x10), r.u16(sg + 0x18)? as usize) else { return Ok(Vec::new()) };
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -374,13 +390,22 @@ fn shaders(r: &R, sg: usize, param: u32) -> Result<Vec<Option<u64>>> {
             let s = r.v(a + 8 * i)?;
             let (texs, params) = (r.v(s + 0x10), r.v(s + 0x20)?);
             let count = *r.d.get(params + 1)? as usize;
-            (0..count).find_map(|k| {
-                let e = params + 8 + 8 * k;
-                (r.u32(e).ok()? == param).then_some(())?;
-                let t = texs.and_then(|texs| r.v(texs + 8 * (r.u32(e + 4).ok()? as usize / 4)));
-                // the texture's name record: its hash
-                Some(t.and_then(|t| r.u64(r.v(t + 0x30)? + 8).ok()).unwrap_or(NO_TEXTURE))
-            })
+            let mut fallback: Option<u64> = None;
+            for &param in params_priority {
+                let hit = (0..count).find_map(|k| {
+                    let e = params + 8 + 8 * k;
+                    (r.u32(e).ok()? == param).then_some(())?;
+                    let t = texs.and_then(|texs| r.v(texs + 8 * (r.u32(e + 4).ok()? as usize / 4)));
+                    Some(t.and_then(|t| r.u64(r.v(t + 0x30)? + 8).ok()).unwrap_or(NO_TEXTURE))
+                });
+                if let Some(h) = hit {
+                    if h != NO_TEXTURE && h != WHITE_BASE_TEXTURE {
+                        return Some(h);
+                    }
+                    fallback.get_or_insert(h);
+                }
+            }
+            fallback
         })();
         out.push(found);
     }

@@ -184,6 +184,7 @@ export function mount(ctx) {
     highlighted = -1,
     paintRgb = [1, 1, 1],
     usePaint = 0,
+    paintFinish = "metallic",
     mesh,
     gl,
     program,
@@ -346,8 +347,26 @@ export function mount(ctx) {
     swatchBtns.push(sw);
     paintBar.append(sw);
   }
+  const finishSelect = el("select", "paint-finish");
+  finishSelect.setAttribute("aria-label", "Paint finish");
+  finishSelect.title = "GTA VI eVehicleColorType finish";
+  [
+    ["metallic", "Metallic"],
+    ["classic", "Classic"],
+    ["pearlescent", "Pearlescent"],
+    ["matte", "Matte"],
+    ["chrome", "Chrome"],
+  ].forEach(([val, text]) => {
+    const o = el("option", "", text);
+    o.value = val;
+    finishSelect.append(o);
+  });
+  finishSelect.onchange = () => {
+    paintFinish = finishSelect.value;
+    requestRender();
+  };
   customPaint.oninput = () => applyPaint(customPaint.value, true, null);
-  paintBar.append(customPaint);
+  paintBar.append(customPaint, finishSelect);
   control.forEach((b) => (b.disabled = true));
   root.append(canvas, hud, paintBar, message, hint, toolbar);
   ctx.stage.append(root);
@@ -425,7 +444,7 @@ layout(location=0) in vec3 position;layout(location=1) in vec3 normal;layout(loc
       compile(
         gl.FRAGMENT_SHADER,
         `#version 300 es
-precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform vec3 paintTint;uniform float usePaint;uniform float opacity;uniform int lit;uniform bool textured;uniform sampler2D diffuse;out vec4 result;void main(){vec4 base=textured?texture(diffuse,texcoord):vec4(color,1.0);if(base.a<.08)discard;vec3 nn=normalize(gl_FrontFacing?n:-n);vec3 keyL=normalize(vec3(.55,-.65,.95));vec3 fillL=normalize(vec3(-.7,.45,.35));vec3 rimL=normalize(vec3(-.2,.85,.45));float diff=max(dot(nn,keyL),0.0)*.72+max(dot(nn,fillL),0.0)*.30+max(dot(nn,rimL),0.0)*.20;float spec=pow(max(dot(nn,normalize(keyL+normalize(vec3(0.0,-1.0,.4)))),0.0),usePaint>.5?42.0:24.0)*(usePaint>.5?.42:.22);vec3 albedo=textured?max(base.rgb,vec3(.085,.088,.105)):base.rgb;float mx=max(base.r,max(base.g,base.b));float mn=min(base.r,min(base.g,base.b));float sat=mx>0.001?(mx-mn)/mx:0.0;float pMask=usePaint*(textured?(1.0-smoothstep(0.14,0.38,sat))*smoothstep(0.16,0.42,mx):1.0);albedo=mix(albedo,albedo*paintTint,pMask);vec3 shaded=albedo*(.38+diff)+vec3(spec);result=vec4(lit==2?nn*.5+.5:lit==1?shaded:base.rgb,base.a*opacity);}`,
+precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform vec3 paintTint;uniform float usePaint;uniform float specPower;uniform float specStrength;uniform float fresnelBoost;uniform float opacity;uniform int lit;uniform bool textured;uniform sampler2D diffuse;out vec4 result;void main(){vec4 base=textured?texture(diffuse,texcoord):vec4(color,1.0);if(base.a<.08)discard;vec3 nn=normalize(gl_FrontFacing?n:-n);vec3 viewDir=normalize(vec3(0.0,-0.85,0.52));vec3 keyL=normalize(vec3(.55,-.65,.95));vec3 fillL=normalize(vec3(-.7,.45,.35));vec3 rimL=normalize(vec3(-.2,.85,.45));float diff=max(dot(nn,keyL),0.0)*.72+max(dot(nn,fillL),0.0)*.30+max(dot(nn,rimL),0.0)*.20;float spec=pow(max(dot(nn,normalize(keyL+viewDir)),0.0),specPower)*specStrength;float fres=pow(1.0-max(dot(nn,viewDir),0.0),3.0)*fresnelBoost;vec3 albedo=textured?max(base.rgb,vec3(.085,.088,.105)):base.rgb;float mx=max(base.r,max(base.g,base.b));float mn=min(base.r,min(base.g,base.b));float sat=mx>0.001?(mx-mn)/mx:0.0;float pMask=usePaint*(textured?(1.0-smoothstep(0.14,0.38,sat))*smoothstep(0.16,0.42,mx):1.0);albedo=mix(albedo,albedo*paintTint,pMask);vec3 coat=mix(vec3(1.0),paintTint*.55+vec3(.45),usePaint*.5)*fres;vec3 shaded=albedo*(.38+diff)+vec3(spec)+coat;result=vec4(lit==2?nn*.5+.5:lit==1?shaded:base.rgb,base.a*opacity);}`,
       ),
     );
     gl.linkProgram(program);
@@ -552,9 +571,15 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform vec3
     const color = gl.getUniformLocation(program, "color"),
       lit = gl.getUniformLocation(program, "lit"),
       paintTintLoc = gl.getUniformLocation(program, "paintTint"),
-      usePaintLoc = gl.getUniformLocation(program, "usePaint");
+      usePaintLoc = gl.getUniformLocation(program, "usePaint"),
+      specPowerLoc = gl.getUniformLocation(program, "specPower"),
+      specStrengthLoc = gl.getUniformLocation(program, "specStrength"),
+      fresnelLoc = gl.getUniformLocation(program, "fresnelBoost");
     gl.uniform3f(paintTintLoc, paintRgb[0], paintRgb[1], paintRgb[2]);
     gl.uniform1f(usePaintLoc, 0);
+    gl.uniform1f(specPowerLoc, 24);
+    gl.uniform1f(specStrengthLoc, 0.22);
+    gl.uniform1f(fresnelLoc, 0);
     gl.uniform1f(gl.getUniformLocation(program, "opacity"), 1);
     gl.uniform1i(gl.getUniformLocation(program, "textured"), 0);
     gl.uniform1i(lit, 0);
@@ -570,31 +595,84 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform vec3
       mode.value === "Normals" ? 2 : mode.value === "Wireframe" ? 0 : 1,
     );
     let draws = 0;
-    for (const part of parts) {
+    const roleOf = (part) => {
+      if (part.materialRole) return part.materialRole;
+      const s = `${part.shader || ""} ${part.name || ""}`.toLowerCase();
+      if (s.includes("wipermask")) return "wipermask";
+      if (s.includes("glass")) return "glass";
+      if (s.includes("tire") || s.includes("tyre") || s.includes("wheel")) return "tire";
+      if (s.includes("chrome")) return "chrome";
+      if (s.includes("reflector") || s.includes("light")) return "reflector";
+      if (s.includes("paint") || s.includes("2lyr")) return "paint";
+      return "standard";
+    };
+    const finishParams = {
+      metallic: [48, 0.52, 0.26],
+      classic: [34, 0.36, 0.16],
+      pearlescent: [54, 0.58, 0.42],
+      matte: [10, 0.08, 0.05],
+      chrome: [96, 0.92, 0.55],
+    }[paintFinish] || [42, 0.42, 0.22];
+    const hasExplicitPaint = parts.some((p) => roleOf(p) === "paint");
+    // Render opaque parts first, then semi-transparent glass so interiors remain visible through windows.
+    const ordered = [
+      ...parts.filter((p) => roleOf(p) !== "glass"),
+      ...parts.filter((p) => roleOf(p) === "glass"),
+    ];
+    for (const part of ordered) {
       if (!part.visible || !part.count || overlay?.isolate) continue;
+      const role = roleOf(part);
       const ghost = overlay?.mode === "ghost";
-      gl.uniform1f(gl.getUniformLocation(program, "opacity"), ghost ? 0.28 : 1);
-      gl.uniform3f(
-        color,
-        ghost ? 0.45 : 0.78,
-        ghost ? 0.66 : 0.76,
-        ghost ? 1 : 0.83,
-      );
+      const isGlass = !ghost && role === "glass" && mode.value === "Textured";
       const textured =
         !ghost && mode.value === "Textured" && !!part.texture && !!mesh.uvs;
       const paintable =
         !ghost &&
         usePaint > 0 &&
+        !textured &&
         (mode.value === "Textured" || mode.value === "Lit Clay") &&
-        !/glass|window|windscreen|tire|tyre|wheel|rim|interior|badge|decal|light|lamp/i.test(
-          `${part.name || ""} ${part.material || ""}`,
-        );
+        (role === "paint" || (!hasExplicitPaint && role === "standard"));
+      if (isGlass) gl.depthMask(false);
+      gl.uniform1f(
+        gl.getUniformLocation(program, "opacity"),
+        ghost ? 0.28 : isGlass ? 0.44 : 1,
+      );
+      if (ghost) {
+        gl.uniform3f(color, 0.45, 0.66, 1);
+      } else if (isGlass) {
+        gl.uniform3f(color, 0.11, 0.15, 0.21);
+      } else if (role === "tire") {
+        gl.uniform3f(color, 0.16, 0.16, 0.18);
+      } else if (role === "chrome") {
+        gl.uniform3f(color, 0.86, 0.88, 0.92);
+      } else if (paintable && paintFinish === "chrome") {
+        gl.uniform3f(color, 0.92, 0.94, 0.97);
+      } else {
+        gl.uniform3f(color, 0.78, 0.76, 0.83);
+      }
       gl.uniform1i(
         gl.getUniformLocation(program, "textured"),
-        textured ? 1 : 0,
+        textured && !isGlass ? 1 : 0,
       );
       gl.uniform1f(usePaintLoc, paintable ? 1 : 0);
-      if (textured) {
+      if (paintable) {
+        gl.uniform1f(specPowerLoc, finishParams[0]);
+        gl.uniform1f(specStrengthLoc, finishParams[1]);
+        gl.uniform1f(fresnelLoc, finishParams[2]);
+      } else if (isGlass) {
+        gl.uniform1f(specPowerLoc, 72);
+        gl.uniform1f(specStrengthLoc, 0.68);
+        gl.uniform1f(fresnelLoc, 0.35);
+      } else if (role === "chrome") {
+        gl.uniform1f(specPowerLoc, 88);
+        gl.uniform1f(specStrengthLoc, 0.82);
+        gl.uniform1f(fresnelLoc, 0.42);
+      } else {
+        gl.uniform1f(specPowerLoc, 24);
+        gl.uniform1f(specStrengthLoc, 0.22);
+        gl.uniform1f(fresnelLoc, 0);
+      }
+      if (textured && !isGlass) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, part.texture);
       }
@@ -606,6 +684,7 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform vec3
         gl.UNSIGNED_INT,
         part.start * 4 * (wire ? 2 : 1),
       );
+      if (isGlass) gl.depthMask(true);
       draws++;
     }
     if (overlay) {
@@ -757,7 +836,7 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform vec3
           ...p,
           start: first,
           count,
-          visible: true,
+          visible: p.materialRole !== "wipermask",
           texture: null,
         };
         start += count;
