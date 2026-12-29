@@ -185,11 +185,25 @@ pub struct AnimFileExportDto {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FkBoneOverrideDto {
+    #[serde(default)]
     pub bone_id: u32,
+    pub bone_name: Option<String>,
     pub rot_deg: [f32; 3],
     pub scale: f32,
     pub weight: f32,
 }
+impl FkBoneOverrideDto {
+    fn track_id(&self) -> u32 {
+        // The clip compiler resolves legacy numeric tags against the same rig as live FK.
+        self.bone_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(vise_hash::joaat32)
+            .unwrap_or(self.bone_id)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FkKeyframeDto {
@@ -1600,7 +1614,10 @@ fn compile_graph_to_mrf_bytes(graph: &AnimGraphDto) -> Result<(String, Vec<u8>),
                         signal: gd.signal.clone(),
                         op: gd.op.clone(),
                         bool_val: gd.value.as_bool(),
-                        num_val: gd.value.as_f64(),
+                        num_val: gd.value.as_f64().or_else(|| {
+                            let literal = gd.value.as_str()?.strip_prefix("0x")?;
+                            u32::from_str_radix(literal, 16).ok().map(f64::from)
+                        }),
                     })
                     .collect(),
                 blend_time: t.blend_time as f32,
@@ -1847,7 +1864,7 @@ fn compile_pose_zcd_bytes(
                 bones: kf
                     .bones
                     .iter()
-                    .map(|b| (b.bone_id, b.rot_deg, b.scale, b.weight))
+                    .map(|b| (b.track_id(), b.rot_deg, b.scale, b.weight))
                     .collect(),
             })
             .collect();
@@ -1862,10 +1879,9 @@ fn compile_pose_zcd_bytes(
     } else {
         let tuple_bones: Vec<(u32, [f32; 3], f32, f32)> = bones
             .iter()
-            .map(|b| (b.bone_id, b.rot_deg, b.scale, b.weight))
+            .map(|b| (b.track_id(), b.rot_deg, b.scale, b.weight))
             .collect();
-        vise_clip::compile_fk_pose_zcd(&stem, &stem, &tuple_bones)
-            .map_err(|e| e.to_string())?
+        vise_clip::compile_fk_pose_zcd(&stem, &stem, &tuple_bones).map_err(|e| e.to_string())?
     };
     vise_clip::inspect_zcd(&bytes, &stem).map_err(|e| e.to_string())?;
     Ok((format!("{stem}.zcd"), bytes))
@@ -2011,31 +2027,15 @@ fn stage_fk_pose(
 }
 #[tauri::command]
 pub fn studio_build_fk_pose_luau(bones: Vec<FkBoneOverrideDto>) -> Result<String, String> {
-    let mut output = String::from("--!strict\n");
-    for b in bones {
-        if !b.scale.is_finite()
-            || b.scale <= 0.0
-            || !b.weight.is_finite()
-            || !(0.0..=1.0).contains(&b.weight)
-        {
-            return Err("FK scale must be positive and finite; weight must be in [0, 1]".into());
-        }
-        // API order is pitch(Y), yaw(Z), roll(X); the UI uses XYZ Euler degrees.
-        let source = vise_clip::build_fk_pose_luau_checked(
-            b.bone_id,
-            b.rot_deg[1],
-            b.rot_deg[2],
-            b.rot_deg[0],
-        )
-        .map_err(|e| e.to_string())?;
-        output.push_str("do\n");
-        output.push_str(&source.replace(
-            "weight = 1",
-            &format!("scale = {}, weight = {}", b.scale, b.weight),
-        ));
-        output.push_str("end\n");
+    vise_clip::FkAnimKeyframe {
+        frame: 0,
+        bones: bones
+            .iter()
+            .map(|b| (b.track_id(), b.rot_deg, b.scale, b.weight))
+            .collect(),
     }
-    Ok(output)
+    .to_pose_luau()
+    .map_err(|e| e.to_string())
 }
 
 const PED_SOURCE: &str = "local ok_ped, ped = pcall(vise.native.call, \"PLAYER::PLAYER_PED_ID\", \"->h\")\nif not ok_ped or ped == nil then\n    return { ok = false, error = \"no player ped\" }\nend\n";
@@ -2674,6 +2674,7 @@ mod tests {
         let state = StudioState::new();
         let bones = || {
             vec![FkBoneOverrideDto {
+                bone_name: None,
                 bone_id: 45509,
                 rot_deg: [10.0, 20.0, 30.0],
                 scale: 1.2,
@@ -2699,18 +2700,61 @@ mod tests {
         assert_eq!(state.staged.lock().unwrap().len(), 1);
     }
     #[test]
+    fn hex_hash_guards_keep_all_32_bits() {
+        let mut graph = studio_anim_presets().remove(0);
+        graph.signals.push(AnimSignalDto {
+            name: "clip_hash".into(),
+            kind: "hash".into(),
+            default_value: json!("0x00000000"),
+            min: None,
+            max: None,
+        });
+        graph.transitions[0].guards.push(AnimGuardDto {
+            signal: "clip_hash".into(),
+            op: "==".into(),
+            value: json!("0xFEDCBA98"),
+        });
+        let (name, bytes) = compile_graph_to_mrf_bytes(&graph).unwrap();
+        let details = vise_clip::inspect_mrf_details(&bytes, &name).unwrap();
+        assert!(details
+            .transitions
+            .iter()
+            .flat_map(|t| &t.conditions)
+            .any(|c| c.kind_id == 9 && c.int_val == Some(0xFEDC_BA98u32 as i32)));
+    }
+
+    #[test]
     fn fk_preserves_rotation_scale_weight_and_rejects_nonfinite() {
         let code = studio_build_fk_pose_luau(vec![FkBoneOverrideDto {
-            bone_id: 7,
+            bone_name: None,
+            bone_id: 40269,
             rot_deg: [0.0, 0.0, 90.0],
             scale: 1.2,
             weight: 0.5,
         }])
         .unwrap();
-        assert!(code.contains("local bone = 7"));
+        assert!(code.contains("PLAYER::PLAYER_PED_ID"));
+        assert!(code.contains("vise.anim.pose.set_many"));
+        assert!(code.contains("\"skel_r_upperarm\""));
+        let named: FkBoneOverrideDto = serde_json::from_value(json!({
+            "boneName": "SKEL_R_UpperArm", "rotDeg": [0, -75, 0], "scale": 1, "weight": 1
+        }))
+        .unwrap();
+        let (_, bytes) = compile_pose_zcd_bytes("named", &[named], None, None, None).unwrap();
+        let named_clip = vise_clip::inspect_zcd(&bytes, "named.zcd").unwrap();
+        assert!(named_clip.clips[0].bone_ids.contains(&0x0295_D8F8));
+        let rest: FkBoneOverrideDto = serde_json::from_value(json!({
+            "boneName": "SKEL_Pelvis", "rotDeg": [0,0,0], "scale": 1, "weight": 1
+        }))
+        .unwrap();
+        assert_eq!(rest.track_id(), vise_hash::joaat32("skel_pelvis"));
+        assert!(!studio_build_fk_pose_luau(vec![rest])
+            .unwrap()
+            .contains("pose.set"));
         assert!(code.contains("scale = 1.2, weight = 0.5"));
         assert!(code.contains("z = 0.70710677"));
         assert!(studio_build_fk_pose_luau(vec![FkBoneOverrideDto {
+            bone_name: None,
             bone_id: 1,
             rot_deg: [f32::NAN, 0.0, 0.0],
             scale: 1.0,
@@ -2789,6 +2833,7 @@ mod tests {
         let zcd_dto_staged = stage_addon_zcd_from_pose(
             "custom@salute",
             &[FkBoneOverrideDto {
+                bone_name: None,
                 bone_id: 40269,
                 rot_deg: [0.0, 45.0, -25.0],
                 scale: 1.0,
@@ -2800,6 +2845,7 @@ mod tests {
                 FkKeyframeDto {
                     frame: 0,
                     bones: vec![FkBoneOverrideDto {
+                        bone_name: None,
                         bone_id: 40269,
                         rot_deg: [0.0, 10.0, 0.0],
                         scale: 1.0,
@@ -2809,6 +2855,7 @@ mod tests {
                 FkKeyframeDto {
                     frame: 44,
                     bones: vec![FkBoneOverrideDto {
+                        bone_name: None,
                         bone_id: 40269,
                         rot_deg: [0.0, 65.0, -25.0],
                         scale: 1.0,
@@ -2831,7 +2878,7 @@ mod tests {
         assert_eq!(mrf_rt.machines[0].states.len(), 3);
         let zcd_rt = vise_clip::inspect_zcd(&queue[1].bytes, "custom@salute.zcd").unwrap();
         assert_eq!(zcd_rt.clips.len(), 1);
-        assert!(zcd_rt.clips[0].bone_ids.contains(&40269));
+        assert!(zcd_rt.clips[0].bone_ids.contains(&0x0295_D8F8));
     }
     #[test]
     fn real_anim_rpf_index_and_inspect_when_installed() {

@@ -215,7 +215,7 @@ fn quantize(values: &[f64], bits: u32) -> (u32, f32, f32, Vec<u32>) {
     (bits, quantum as f32, lo as f32, packed)
 }
 
-fn build_block(channels: &[Chan], frames: usize, track_count: usize) -> Vec<u8> {
+fn build_block(channels: &[Chan], start: usize, frames: usize, track_count: usize) -> Vec<u8> {
     let mut grouped: [Vec<&Chan>; 11] = Default::default();
     for ch in channels {
         grouped[ch.kind].push(ch);
@@ -249,7 +249,7 @@ fn build_block(channels: &[Chan], frames: usize, track_count: usize) -> Vec<u8> 
                     params.extend_from_slice(&offset.to_le_bytes());
                     total_bits += *nbits as usize;
                     for (fi, row) in bit_rows.iter_mut().enumerate() {
-                        let word = packed[fi];
+                        let word = packed[start + fi];
                         for b in 0..*nbits {
                             row.push(((word >> b) & 1) as u8);
                         }
@@ -397,7 +397,7 @@ pub fn compile_vanim_spec(spec: &VanimSpec) -> StudioResult<Vec<u8>> {
         hash: u32,
         anim_hash: u32,
         tracks: Vec<(u32, u32, u32)>,
-        block: Vec<u8>,
+        blocks: Vec<Vec<u8>>,
         frames: usize,
         duration: f32,
         clip_text: String,
@@ -443,9 +443,9 @@ pub fn compile_vanim_spec(spec: &VanimSpec) -> StudioResult<Vec<u8>> {
                 .unwrap_or(2)
                 .max(2)
         });
-        if frames < 1 {
+        if !(1..=65535).contains(&frames) {
             return Err(StudioError::invalid_format(format!(
-                "{cname}: frames must be >= 1"
+                "{cname}: frames must be in 1..=65535"
             )));
         }
 
@@ -534,14 +534,22 @@ pub fn compile_vanim_spec(spec: &VanimSpec) -> StudioResult<Vec<u8>> {
             }
         }
 
-        let block = build_block(&channels, frames, built_tracks.len());
+        // Adjacent blocks share their boundary sample.
+        const BLOCK_FRAMES: usize = 60;
+        let blocks = (0..frames.saturating_sub(1).max(1))
+            .step_by(BLOCK_FRAMES - 1)
+            .map(|start| {
+                let count = (frames - start).min(BLOCK_FRAMES);
+                build_block(&channels, start, count, built_tracks.len())
+            })
+            .collect();
         let duration = ((frames.saturating_sub(1)) as f32) / fps;
         let anim_name = format!("{dict_name}@{cname}");
         prepared.push(PreparedClip {
             hash: joaat32(cname),
             anim_hash: joaat32(&anim_name),
             tracks: built_tracks,
-            block,
+            blocks,
             frames,
             duration,
             clip_text: format!("pack:/{cname}.clip"),
@@ -562,9 +570,9 @@ pub fn compile_vanim_spec(spec: &VanimSpec) -> StudioResult<Vec<u8>> {
     let anim_at: Vec<usize> = (0..prepared.len()).map(|_| img.zeros(0x70)).collect();
 
     let mut block_arr_at = Vec::with_capacity(prepared.len());
-    for _ in &prepared {
+    for clip in &prepared {
         img.align(8);
-        block_arr_at.push(img.zeros(8));
+        block_arr_at.push(img.zeros(8 * clip.blocks.len()));
     }
     let mut track_at = Vec::with_capacity(prepared.len());
     for clip in &prepared {
@@ -608,8 +616,12 @@ pub fn compile_vanim_spec(spec: &VanimSpec) -> StudioResult<Vec<u8>> {
 
     let mut block_at = Vec::with_capacity(prepared.len());
     for clip in &prepared {
-        img.align(16);
-        block_at.push(img.raw(&clip.block));
+        let mut offsets = Vec::with_capacity(clip.blocks.len());
+        for block in &clip.blocks {
+            img.align(16);
+            offsets.push(img.raw(block));
+        }
+        block_at.push(offsets);
     }
 
     img.align(16);
@@ -758,16 +770,21 @@ pub fn compile_vanim_spec(spec: &VanimSpec) -> StudioResult<Vec<u8>> {
         img.f32(a + 0x28, clip.duration);
         img.u32(a + 0x2C, 0);
         img.p64(a + 0x30, Some(clip.anim_off));
-        img.u32(a + 0x48, clip.block.len() as u32);
+        img.u32(
+            a + 0x48,
+            clip.blocks.iter().map(Vec::len).max().unwrap_or(0) as u32,
+        );
         img.p64(a + 0x50, Some(block_arr_at[i]));
-        img.u16(a + 0x58, 1);
+        img.u16(a + 0x58, clip.blocks.len() as u16);
         img.u16(a + 0x5A, 1);
         if !clip.tracks.is_empty() {
             img.p64(a + 0x60, Some(track_at[i]));
         }
         img.u16(a + 0x68, clip.tracks.len() as u16);
         img.u16(a + 0x6A, clip.tracks.len() as u16);
-        img.p64(block_arr_at[i], Some(block_at[i]));
+        for (j, &offset) in block_at[i].iter().enumerate() {
+            img.p64(block_arr_at[i] + 8 * j, Some(offset));
+        }
     }
 
     wrap_rsc8(img.0)
@@ -841,21 +858,38 @@ pub fn compile_fk_anim_zcd(
     keyframes: &[FkAnimKeyframe],
 ) -> StudioResult<Vec<u8>> {
     if keyframes.is_empty() {
-        return Err(StudioError::invalid_format("at least one keyframe is required"));
+        return Err(StudioError::invalid_format(
+            "at least one keyframe is required",
+        ));
     }
     if !fps.is_finite() || fps <= 0.0 || fps > 120.0 {
         return Err(StudioError::invalid_format("fps must be between 1 and 120"));
     }
-    let frames = total_frames.clamp(2, 600);
+    if !(2..=65535).contains(&total_frames) {
+        return Err(StudioError::invalid_format(
+            "FK timeline must have 2..=65535 frames",
+        ));
+    }
+    let frames = total_frames;
     let mut sorted = keyframes.to_vec();
     sorted.sort_by_key(|k| k.frame);
+    // Resolve before collecting tracks so old tag-only and named keys interpolate together.
+    for key in &mut sorted {
+        for (id, _, _, _) in &mut key.bones {
+            if let Some(name) = crate::pose::ped_bone_name(*id) {
+                *id = joaat32(name);
+            }
+        }
+    }
     // Validate finite inputs and collect every bone touched across any keyframe.
     let mut active_rot_bones: Vec<u32> = Vec::new();
     let mut active_scale_bones: Vec<u32> = Vec::new();
     for kf in &sorted {
         for &(bone_id, rot_deg, scale, weight) in &kf.bones {
             if !rot_deg.iter().all(|v| v.is_finite()) || !scale.is_finite() || !weight.is_finite() {
-                return Err(StudioError::invalid_format("keyframe values must be finite"));
+                return Err(StudioError::invalid_format(
+                    "keyframe values must be finite",
+                ));
             }
             if rot_deg.iter().any(|v| v.abs() > 1e-4)
                 && weight > 1e-4
@@ -863,9 +897,7 @@ pub fn compile_fk_anim_zcd(
             {
                 active_rot_bones.push(bone_id);
             }
-            if (scale - 1.0).abs() > 1e-4
-                && weight > 1e-4
-                && !active_scale_bones.contains(&bone_id)
+            if (scale - 1.0).abs() > 1e-4 && weight > 1e-4 && !active_scale_bones.contains(&bone_id)
             {
                 active_scale_bones.push(bone_id);
             }
@@ -995,6 +1027,51 @@ mod tests {
         .unwrap();
         let pose_insp = inspect_zcd(&pose_bytes, "custom@salute.zcd").unwrap();
         assert_eq!(pose_insp.clips.len(), 1);
-        assert!(pose_insp.clips[0].bone_ids.contains(&40269));
+        assert!(pose_insp.clips[0].bone_ids.contains(&0x0295_D8F8));
+        assert!(!pose_insp.clips[0].bone_ids.contains(&40269));
+    }
+
+    #[test]
+    fn long_fk_blocks_repeat_the_boundary_frame() {
+        let keys = [0, 120].map(|frame| FkAnimKeyframe {
+            frame,
+            bones: vec![(
+                if frame == 0 {
+                    40269
+                } else {
+                    joaat32("skel_r_upperarm")
+                },
+                [0.0, -(frame as f32), 0.0],
+                1.0,
+                1.0,
+            )],
+        });
+        let bytes = compile_fk_anim_zcd("wave", "wave", 30.0, 121, &keys).unwrap();
+        let report = inspect_zcd(&bytes, "wave.zcd").unwrap();
+        assert_eq!(report.clips[0].track_count, 2);
+        assert!(report.clips[0].bone_ids.contains(&joaat32("skel_root")));
+        let img = &bytes[16..];
+        let anim = 0xB0 + 0x90 + 0x70;
+        let ptr =
+            |at| u64::from_le_bytes(img[at..at + 8].try_into().unwrap()) as usize - VBASE as usize;
+        let word = |at| u16::from_le_bytes(img[at..at + 2].try_into().unwrap()) as usize;
+        let table = ptr(anim + 0x50);
+        assert_eq!(word(anim + 0x58), 3);
+        let mut sum = 0;
+        let mut previous = None;
+        for i in 0..3 {
+            let at = ptr(table + i * 8);
+            let count = word(at + 22);
+            let stride = word(at + 24);
+            let start =
+                at + 32 + u32::from_le_bytes(img[at + 12..at + 16].try_into().unwrap()) as usize;
+            assert!(stride > 0 && count <= 60);
+            if let Some(last) = previous {
+                assert_eq!(&img[start..start + stride], last);
+            }
+            previous = Some(&img[start + (count - 1) * stride..start + count * stride]);
+            sum += count;
+        }
+        assert_eq!(sum, 121 + 3 - 1);
     }
 }

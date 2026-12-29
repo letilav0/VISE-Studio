@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: MIT. Native MoVE v19 graph DTOs throughout.
 import { el, button, scope, viewRoot, download, copy } from "./ui.js";
 import { mountPose, pedBones } from "./fk_pose.js";
+function boneHash(name) {
+  let hash = 0;
+  for (const char of name.toLowerCase()) {
+    hash = (hash + char.charCodeAt(0)) >>> 0;
+    hash += hash << 10;
+    hash ^= hash >>> 6;
+  }
+  hash += hash << 3;
+  hash ^= hash >>> 11;
+  return (hash + (hash << 15)) >>> 0;
+}
+
 export function mount(ctx, options = {}) {
   const root = viewRoot("animations"),
     life = scope(root),
@@ -58,6 +70,7 @@ export function mount(ctx, options = {}) {
       } else {
         inspect();
         frameGraph();
+        ctx.run(sync);
       }
     });
     tab.setAttribute("aria-pressed", String(id === mode));
@@ -500,6 +513,7 @@ export function mount(ctx, options = {}) {
   });
   life.on(window, "keydown", (e) => {
     if (
+      mode !== "graph" ||
       !["Delete", "Backspace"].includes(e.key) ||
       /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) ||
       document.activeElement?.isContentEditable
@@ -511,14 +525,20 @@ export function mount(ctx, options = {}) {
       remove.click();
     }
   });
+  function background(target) {
+    return [stage, world, cards, edges, edgeLabels].includes(target);
+  }
   life.on(stage, "pointerdown", (e) => {
-    if (e.target === stage || e.target === world || e.target === cards) {
+    if (background(e.target)) {
+      selection = null;
+      draw();
+      inspect();
       drag = { x: e.clientX, y: e.clientY, ox: pan[0], oy: pan[1] };
       stage.setPointerCapture(e.pointerId);
     }
   });
   life.on(stage, "dblclick", (e) => {
-    if (e.target !== stage && e.target !== world && e.target !== cards) return;
+    if (!background(e.target)) return;
     const rect = stage.getBoundingClientRect();
     const s = addState();
     s.x = Math.max(0, Math.round((e.clientX - rect.left - pan[0]) / zoom - 100));
@@ -657,6 +677,27 @@ export function mount(ctx, options = {}) {
     }
     if (selection.kind === "state") {
       inspector.append(el("h2", "", "State properties"));
+      const stateId = field(inspector, obj, "id", "State ID");
+      stateId.onchange = () => {
+        const next = stateId.value.trim();
+        if (!next || next === "*" || graph.states.some((s) => s !== obj && s.id === next)) {
+          stateId.value = obj.id;
+          return;
+        }
+        for (const t of graph.transitions) {
+          if (t.from === obj.id) t.from = next;
+          if (t.to === obj.id) t.to = next;
+        }
+        for (const state of graph.states)
+          if (state.parentId === obj.id) state.parentId = next;
+        if (graph.defaultState === obj.id) graph.defaultState = next;
+        if (active === obj.id) active = next;
+        if (port === obj.id) port = null;
+        obj.id = next;
+        selection.id = next;
+        draw();
+        inspect();
+      };
       if (obj.rawHash || obj.leafInfo || obj.nodeKind) {
         const meta = el("div", "mrf-meta-box");
         meta.append(
@@ -744,13 +785,16 @@ export function mount(ctx, options = {}) {
               : input.value === "false"
                 ? false
                 : input.value.trim() !== "" &&
+                    !/^0x/i.test(input.value.trim()) &&
                     Number.isFinite(Number(input.value))
                   ? Number(input.value)
-                  : input.value;
+                  : input.value.trim();
+          draw();
         };
         row.append(
           button("Remove Guard", () => {
             obj.guards.splice(obj.guards.indexOf(guard), 1);
+            draw();
             inspect();
           }),
         );
@@ -763,6 +807,7 @@ export function mount(ctx, options = {}) {
             op: ">",
             value: 0,
           });
+          draw();
           inspect();
         }),
       );
@@ -859,6 +904,7 @@ export function mount(ctx, options = {}) {
         const name = field(row, signal, "name", "Signal name");
         name.onchange = () => {
           const next = name.value.trim();
+          if (next === signal.name) return;
           if (
             !next ||
             graph.signals.some((s) => s !== signal && s.name === next)
@@ -868,10 +914,15 @@ export function mount(ctx, options = {}) {
           }
           values[next] = values[signal.name];
           delete values[signal.name];
-          for (const t of graph.transitions)
+          for (const t of graph.transitions) {
+            if (t.event === signal.name) t.event = next;
             for (const g of t.guards)
               if (g.signal === signal.name) g.signal = next;
+          }
+          if (events.delete(signal.name)) events.add(next);
           signal.name = next;
+          draw();
+          inspect();
         };
         const kind = field(row, signal, "kind", "Signal type", "text", [
           "bool",
@@ -943,7 +994,15 @@ export function mount(ctx, options = {}) {
           );
         row.append(
           button("Delete Signal", () => {
+            for (const t of graph.transitions) {
+              if (t.event === signal.name) t.event = "";
+              t.guards = t.guards.filter((g) => g.signal !== signal.name);
+            }
+            events.delete(signal.name);
+            delete values[signal.name];
             graph.signals.splice(graph.signals.indexOf(signal), 1);
+            draw();
+            inspect();
             renderLibrary();
           }),
         );
@@ -1112,11 +1171,13 @@ export function mount(ctx, options = {}) {
             ? { path: a.path }
             : { archiveChain: a.archiveChain, entryIndex: a.entryIndex },
           boneManifest: ids.map((id) => {
-            const b = pedBones.find((b) => b[1] === id);
+            const b = pedBones.find(
+              (b) => boneHash(b[0]) === (id >>> 0) || b[1] === id,
+            );
             return {
               boneId: id,
               name: b?.[0] ?? null,
-              parentId: b && b[2] >= 0 ? pedBones[b[2]][1] : null,
+              parentId: b && b[2] >= 0 ? boneHash(pedBones[b[2]][0]) : null,
             };
           }),
           note: "Clip metadata and bone manifest; sampled keyframe transforms are not decoded.",
@@ -1229,14 +1290,19 @@ export function mount(ctx, options = {}) {
     raf = requestAnimationFrame(tick);
   }
   async function sync() {
-    if (!life.alive || liveBusy) return;
+    if (!life.alive || mode !== "graph" || liveBusy) return;
     liveBusy = true;
     try {
       const data = await ctx.invoke("studio_anim_live_sync", {
         action: live ? "read" : "status",
         payload: live ? { graph } : {},
       });
-      if (!life.alive) return;
+      if (!life.alive || mode !== "graph") return;
+      const bridge = document.querySelector("#bridge");
+      if (bridge) {
+        bridge.textContent = "DevBridge · " + (data.reachable ? "Live" : "Offline");
+        bridge.dataset.connected = String(!!data.reachable);
+      }
       connection.textContent =
         "DevBridge · " + (data.reachable ? "Connected" : "Offline");
       connection.dataset.connected = String(!!data.reachable);

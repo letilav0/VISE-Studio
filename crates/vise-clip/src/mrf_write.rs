@@ -74,7 +74,7 @@ fn put_i32(buf: &mut Vec<u8>, v: i32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
-fn encode_conditions(tr: &MrfCompileTransition) -> Vec<u8> {
+fn encode_conditions(tr: &MrfCompileTransition, kinds: &HashMap<u32, u8>) -> StudioResult<Vec<u8>> {
     let mut out = Vec::new();
     if !tr.event.trim().is_empty() {
         let h = name_or_hex_hash(&tr.event);
@@ -93,8 +93,10 @@ fn encode_conditions(tr: &MrfCompileTransition) -> Vec<u8> {
             put_u16(&mut out, if want_true { 0 } else { 1 });
             put_u32(&mut out, h);
         } else if let Some(v) = g.num_val {
-            if !v.is_finite() {
-                continue;
+            if !(v as f32).is_finite() {
+                return Err(StudioError::invalid_format(
+                    "guard value must fit a finite float",
+                ));
             }
             match g.op.as_str() {
                 ">" => {
@@ -121,20 +123,36 @@ fn encode_conditions(tr: &MrfCompileTransition) -> Vec<u8> {
                     put_u32(&mut out, h);
                     put_u32(&mut out, (v as f32).to_bits());
                 }
-                "==" => {
-                    put_u16(&mut out, 9);
-                    put_u16(&mut out, 0);
-                    put_u32(&mut out, h);
-                    put_i32(&mut out, v.round() as i32);
+                "==" | "!=" | "~=" => {
+                    let equal = g.op == "==";
+                    match kinds.get(&h) {
+                        Some(2 | 4) => {
+                            if v.fract() != 0.0 || !(i32::MIN as f64..=u32::MAX as f64).contains(&v)
+                            {
+                                return Err(StudioError::invalid_format("invalid integer guard"));
+                            }
+                            put_u16(&mut out, if equal { 9 } else { 10 });
+                            put_u16(&mut out, 0);
+                            put_u32(&mut out, h);
+                            put_u32(&mut out, v as i64 as u32);
+                        }
+                        _ => {
+                            let center = v as f32;
+                            let eps = 1e-5_f32.max(center.abs() * f32::EPSILON);
+                            put_u16(&mut out, if equal { 0 } else { 1 });
+                            put_u16(&mut out, 0);
+                            put_u32(&mut out, h);
+                            put_u32(&mut out, (center - eps).to_bits());
+                            put_u32(&mut out, (center + eps).to_bits());
+                        }
+                    }
                 }
-                "!=" | "~=" => {
-                    put_u16(&mut out, 10);
-                    put_u16(&mut out, 0);
-                    put_u32(&mut out, h);
-                    put_i32(&mut out, v.round() as i32);
-                }
-                _ => {}
+                _ => return Err(StudioError::invalid_format("unsupported guard operator")),
             }
+        } else {
+            return Err(StudioError::invalid_format(
+                "guard needs a boolean or numeric value",
+            ));
         }
     }
     if let Some(exit) = tr.exit_time {
@@ -144,7 +162,7 @@ fn encode_conditions(tr: &MrfCompileTransition) -> Vec<u8> {
             put_u32(&mut out, exit.clamp(0.0, 1.0).to_bits());
         }
     }
-    out
+    Ok(out)
 }
 
 /// Compile a MoVE v19 state machine spec into raw `.mrf` bytes.
@@ -216,6 +234,7 @@ pub fn compile_mrf_graph(spec: &MrfCompileSpec) -> StudioResult<Vec<u8>> {
         }
     }
 
+    let kinds: HashMap<_, _> = defs.iter().copied().collect();
     // Group outgoing transitions per state (expanding wildcard "*" across all other states).
     let mut outgoing: Vec<Vec<(usize, &MrfCompileTransition, Vec<u8>)>> =
         vec![Vec::new(); ordered.len()];
@@ -223,7 +242,7 @@ pub fn compile_mrf_graph(spec: &MrfCompileSpec) -> StudioResult<Vec<u8>> {
         let Some(&to_idx) = state_index.get(tr.to.as_str()) else {
             continue;
         };
-        let cond_bytes = encode_conditions(tr);
+        let cond_bytes = encode_conditions(tr, &kinds)?;
         // Ensure referenced event / bool signals appear in arrA / arrB.
         if !tr.event.trim().is_empty() {
             let h = name_or_hex_hash(&tr.event);
@@ -269,6 +288,13 @@ pub fn compile_mrf_graph(spec: &MrfCompileSpec) -> StudioResult<Vec<u8>> {
     let mut cursor = sm_len;
     const RECORD_BYTES: usize = 28;
     const CLIP_LEAF_BYTES: usize = 32;
+    let container_size = |trans_bytes: usize| {
+        0x30 + if trans_bytes == 0 {
+            RECORD_BYTES
+        } else {
+            trans_bytes
+        }
+    };
 
     for (idx, _) in ordered.iter().enumerate() {
         state_offsets.push(cursor);
@@ -276,7 +302,7 @@ pub fn compile_mrf_graph(spec: &MrfCompileSpec) -> StudioResult<Vec<u8>> {
             .iter()
             .map(|(_, _, conds)| 0x4C + conds.len())
             .sum();
-        let container_len = 0x30 + trans_bytes + RECORD_BYTES;
+        let container_len = container_size(trans_bytes);
         cursor += container_len + CLIP_LEAF_BYTES;
     }
 
@@ -317,18 +343,24 @@ pub fn compile_mrf_graph(spec: &MrfCompileSpec) -> StudioResult<Vec<u8>> {
         let clip_hash = name_or_hex_hash(clip_name);
         let trans_list = &outgoing[idx];
         let trans_bytes: usize = trans_list.iter().map(|(_, _, c)| 0x4C + c.len()).sum();
-        let container_len = 0x30 + trans_bytes + RECORD_BYTES;
+        let container_len = container_size(trans_bytes);
 
         put_u16(&mut stream, 0x16);
-        put_u16(&mut stream, idx as u16);
+        // This field is flags, not a state reference. The catalog caps it at 32.
+        put_u16(&mut stream, idx.min(32) as u16);
         put_u32(&mut stream, shash);
         put_u32(&mut stream, (container_len - 8) as u32);
         put_u32(&mut stream, 1); // +0x0C flags32
-        put_u32(&mut stream, ((trans_list.len() as u32) << 24) | (1u32 << 16)); // +0x10
+        put_u32(
+            &mut stream,
+            ((trans_list.len() as u32) << 24) | (1u32 << 16),
+        ); // +0x10
         stream.extend_from_slice(&[0u8; 0x10]); // +0x14..+0x24
         put_u32(&mut stream, 0x0C); // +0x24 trans rel
-        put_u32(&mut stream, (8 + trans_bytes) as u32); // +0x28 rec rel from +0x28
-        put_u32(&mut stream, 1); // +0x2C rec_count = 1
+                                    // The catalog requires +0x28 to point at +0x30. With outgoing
+                                    // transitions this is the first transition, not a size-prefixed record.
+        put_u32(&mut stream, 8);
+        put_u32(&mut stream, u32::from(trans_list.is_empty()));
 
         // Transitions
         for (to_idx, tr, conds) in trans_list {
@@ -341,7 +373,9 @@ pub fn compile_mrf_graph(spec: &MrfCompileSpec) -> StudioResult<Vec<u8>> {
             };
             let mut block = vec![0u8; 0x4C];
             block[0x00..0x04].copy_from_slice(&0x5541_404Au32.to_le_bytes());
-            block[0x0C..0x10].copy_from_slice(&joaat32(&format!("{}_{}", state.id, ordered[*to_idx].id)).to_le_bytes());
+            block[0x0C..0x10].copy_from_slice(
+                &joaat32(&format!("{}_{}", state.id, ordered[*to_idx].id)).to_le_bytes(),
+            );
             block[0x10..0x14].copy_from_slice(&(tsize as u32).to_le_bytes());
             block[0x14..0x18].copy_from_slice(&0xADD2_3FFFu32.to_le_bytes());
             block[0x1C..0x20].copy_from_slice(&blend.to_bits().to_le_bytes());
@@ -355,14 +389,16 @@ pub fn compile_mrf_graph(spec: &MrfCompileSpec) -> StudioResult<Vec<u8>> {
             stream.extend_from_slice(conds);
         }
 
-        // Modal 28-byte state record
-        put_u32(&mut stream, RECORD_BYTES as u32);
-        put_u32(&mut stream, 0x0100_0000);
-        put_u32(&mut stream, 0);
-        put_u32(&mut stream, shash);
-        put_u32(&mut stream, 0);
-        put_u32(&mut stream, 0);
-        put_u32(&mut stream, 0);
+        if trans_list.is_empty() {
+            // Modal 28-byte state record
+            put_u32(&mut stream, RECORD_BYTES as u32);
+            put_u32(&mut stream, 0x0100_0000);
+            put_u32(&mut stream, 0);
+            put_u32(&mut stream, shash);
+            put_u32(&mut stream, 0);
+            put_u32(&mut stream, 0);
+            put_u32(&mut stream, 0);
+        }
 
         // Clip leaf node (type 0x0B, 32 bytes)
         put_u16(&mut stream, 0x0B);
@@ -378,7 +414,9 @@ pub fn compile_mrf_graph(spec: &MrfCompileSpec) -> StudioResult<Vec<u8>> {
 
     // Wrap with 32-byte MoVE v19 header + signal tables.
     let size_a = (12 + (arr_a.len() + arr_b.len()) * 4 + stream.len()) as i32;
-    let mut out = Vec::with_capacity(0x20 + 32 + arr_a.len() * 4 + arr_b.len() * 4 + defs.len() * 5 + stream.len());
+    let mut out = Vec::with_capacity(
+        0x20 + 32 + arr_a.len() * 4 + arr_b.len() * 4 + defs.len() * 5 + stream.len(),
+    );
     out.extend_from_slice(b"MoVE");
     put_u32(&mut out, 19);
     put_u32(&mut out, 0);
@@ -413,7 +451,7 @@ mod tests {
 
     #[test]
     fn compiled_mrf_round_trips_states_signals_blend_and_conditions() {
-        let spec = MrfCompileSpec {
+        let mut spec = MrfCompileSpec {
             name: "custom_wave_net".into(),
             default_state: "Idle".into(),
             signals: vec![
@@ -469,6 +507,25 @@ mod tests {
                 },
             ],
         };
+        for (name, kind, value, op) in [
+            ("Speed", "float", 0.375, "=="),
+            ("Speed", "float", 0.375, "!="),
+            ("Index", "int", 42.0, "=="),
+            ("Hash", "hash", 0xFEDC_BA98u32 as f64, "!="),
+        ] {
+            if name != "Speed" {
+                spec.signals.push(MrfCompileSignal {
+                    name: name.into(),
+                    kind: kind.into(),
+                });
+            }
+            spec.transitions[0].guards.push(MrfCompileGuard {
+                signal: name.into(),
+                op: op.into(),
+                bool_val: None,
+                num_val: Some(value),
+            });
+        }
         let bytes = compile_mrf_graph(&spec).unwrap();
         let det = inspect_mrf_details(&bytes, "custom_wave_net.mrf").unwrap();
         assert_eq!(det.name_hash, joaat32("custom_wave_net"));
@@ -479,8 +536,47 @@ mod tests {
         assert_eq!(det.flags, vec![joaat32("Active")]);
         assert_eq!(det.transitions.len(), 2);
         assert!((det.transitions[0].blend_time - 0.25).abs() < 1e-5);
-        assert_eq!(det.transitions[0].conditions.len(), 2);
+        let guards = &det.transitions[0].conditions;
+        assert_eq!(
+            guards.iter().map(|c| c.kind_id).collect::<Vec<_>>(),
+            [2, 3, 0, 1, 9, 10]
+        );
+        assert!(guards[2].float_a.unwrap() < 0.375 && guards[2].float_b.unwrap() > 0.375);
+        assert_eq!(guards[4].int_val, Some(42));
+        assert_eq!(guards[5].int_val, Some(0xFEDC_BA98u32 as i32));
         assert_eq!(det.transitions[1].conditions.len(), 2);
         assert_eq!(det.transitions[1].conditions[1].kind_id, 12);
+
+        assert!((det.transitions[1].conditions[1].float_a.unwrap() - 0.95).abs() < 1e-5);
+
+        // Exercise the catalog's state machine and container bounds past state 32.
+        for i in 2..40 {
+            spec.states.push(MrfCompileState {
+                id: format!("state_{i}"),
+                clip: "idle".into(),
+            });
+        }
+        let data = compile_mrf_graph(&spec).unwrap();
+        let root = 0x20 + 16 + 8 + spec.signals.len() * 5 + 10;
+        let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(word(root + 0x10) >> 16, 40);
+        assert_eq!(word(root + 0x24), 0x34 + 40 * 8);
+        assert_eq!(word(root + 0x54), 4 + 40 * 8);
+        for i in 0..40 {
+            let rel = root + 0x5C + 8 * i;
+            let at = rel + word(rel);
+            assert_eq!(word(at) & 0xffff, 0x16);
+            assert!(word(at) >> 16 <= 32);
+            assert_eq!(word(at + 0x24), 12);
+            assert_eq!(word(at + 0x28), 8);
+            let end = at + 8 + word(at + 8);
+            let mut pos = at + 0x30;
+            for _ in 0..word(at + 0x2c) {
+                assert!(word(pos) >= 4);
+                pos += word(pos);
+                assert!(pos <= end);
+            }
+            assert_eq!(word(end) & 0xffff, 0x0b);
+        }
     }
 }

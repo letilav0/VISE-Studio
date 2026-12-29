@@ -6,48 +6,89 @@
 
 use vise_studio_api::{StudioError, StudioResult};
 
-/// Safe Luau that poses one bone on `vise.ped` through `vise.anim.pose.set`.
-///
-/// The snippet contains only numeric literals. Non-finite angles are rejected.
-pub fn build_fk_pose_luau(bone_id: u32, pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> String {
-    match quat_from_euler(pitch_deg, yaw_deg, roll_deg) {
-        Ok([x, y, z, w]) => format!(
-            "-- VISE anim_pose live FK preview\n\
-             local bone = {bone_id}\n\
-             local ped = vise.ped.local_player()\n\
-             if ped ~= nil and vise.anim ~= nil and vise.anim.pose ~= nil then\n\
-             \tvise.anim.pose.set(ped, bone, {{ rot = {{ x = {x}, y = {y}, z = {z}, w = {w} }}, weight = 1 }})\n\
-             end\n",
-            x = fmt_num(x),
-            y = fmt_num(y),
-            z = fmt_num(z),
-            w = fmt_num(w),
-        ),
-        Err(_) => String::new(),
-    }
+const PED_BONES: &[(u32, &str)] = &[
+    (0, "skel_root"),
+    (11816, "skel_pelvis"),
+    (23553, "skel_spine0"),
+    (24816, "skel_spine1"),
+    (24817, "skel_spine2"),
+    (24818, "skel_spine3"),
+    (39317, "skel_neck_1"),
+    (31086, "skel_head"),
+    (45509, "skel_l_upperarm"),
+    (61163, "skel_l_forearm"),
+    (18905, "skel_l_hand"),
+    (40269, "skel_r_upperarm"),
+    (28252, "skel_r_forearm"),
+    (57005, "skel_r_hand"),
+    (58271, "skel_l_thigh"),
+    (63931, "skel_l_calf"),
+    (14201, "skel_l_foot"),
+    (51826, "skel_r_thigh"),
+    (36864, "skel_r_calf"),
+    (52301, "skel_r_foot"),
+    (64729, "skel_l_clavicle"),
+    (10706, "skel_r_clavicle"),
+];
+
+pub(crate) fn ped_bone_name(id: u32) -> Option<&'static str> {
+    PED_BONES
+        .iter()
+        .find_map(|&(tag, name)| (tag == id || vise_hash::joaat32(name) == id).then_some(name))
 }
 
-/// Same snippet, with an error when an angle is not finite.
+pub fn build_fk_pose_luau(bone_id: u32, pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> String {
+    build_fk_pose_luau_checked(bone_id, pitch_deg, yaw_deg, roll_deg).unwrap_or_default()
+}
+
 pub fn build_fk_pose_luau_checked(
     bone_id: u32,
     pitch_deg: f32,
     yaw_deg: f32,
     roll_deg: f32,
 ) -> StudioResult<String> {
-    let [x, y, z, w] = quat_from_euler(pitch_deg, yaw_deg, roll_deg)?;
-    let text = format!(
-        "-- VISE anim_pose live FK preview\n\
-         local bone = {bone_id}\n\
-         local ped = vise.ped.local_player()\n\
-         if ped ~= nil and vise.anim ~= nil and vise.anim.pose ~= nil then\n\
-         \tvise.anim.pose.set(ped, bone, {{ rot = {{ x = {x}, y = {y}, z = {z}, w = {w} }}, weight = 1 }})\n\
-         end\n",
-        x = fmt_num(x),
-        y = fmt_num(y),
-        z = fmt_num(z),
-        w = fmt_num(w),
-    );
-    Ok(text)
+    crate::FkAnimKeyframe {
+        frame: 0,
+        bones: vec![(bone_id, [roll_deg, pitch_deg, yaw_deg], 1.0, 1.0)],
+    }
+    .to_pose_luau()
+}
+
+impl crate::FkAnimKeyframe {
+    pub fn to_pose_luau(&self) -> StudioResult<String> {
+        // The native batch requires a common weight across all rows.
+        let mut groups: Vec<(f32, String)> = Vec::new();
+        for &(id, [roll, pitch, yaw], scale, weight) in &self.bones {
+            let [x, y, z, w] = quat_from_euler(pitch, yaw, roll)?;
+            if !scale.is_finite() || scale <= 0.0 || !(0.0..=1.0).contains(&weight) {
+                return Err(StudioError::invalid_argument("invalid FK scale or weight"));
+            }
+            if [roll, pitch, yaw] == [0.0; 3] && scale == 1.0 {
+                continue;
+            }
+            let bone = ped_bone_name(id)
+                .ok_or_else(|| StudioError::invalid_argument("unknown ped bone"))?;
+            let row = format!(
+                "    {{ bone = \"{bone}\", rot = {{ x = {}, y = {}, z = {}, w = {} }}, scale = {scale}, weight = {weight} }},\n",
+                fmt_num(x), fmt_num(y), fmt_num(z), fmt_num(w),
+            );
+            if let Some((_, rows)) = groups.iter_mut().find(|(w, _)| *w == weight) {
+                rows.push_str(&row);
+            } else {
+                groups.push((weight, row));
+            }
+        }
+        let mut text = String::from(
+            "--!strict\nlocal ped = vise.native.call(\"PLAYER::PLAYER_PED_ID\", \"->h\")\n\
+             if not vise.native.handle_valid(ped) then return end\n",
+        );
+        for (_, rows) in groups {
+            text.push_str("do\nlocal bones = {\n");
+            text.push_str(&rows);
+            text.push_str("}\nassert(vise.anim.pose.set_many(ped, bones))\nend\n");
+        }
+        Ok(text)
+    }
 }
 
 fn quat_from_euler(pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> StudioResult<[f32; 4]> {
@@ -98,21 +139,38 @@ mod tests {
 
     #[test]
     fn identity_pose_is_a_safe_snippet() {
-        let text = build_fk_pose_luau(7, 0.0, 0.0, 0.0);
-        assert!(text.contains("local bone = 7"));
-        assert!(text.contains("vise.ped.local_player()"));
-        assert!(text.contains("vise.anim.pose.set"));
-        assert!(text.contains("w = 1"));
-        assert!(text.contains("x = 0"));
-        assert!(!text.contains("--[["));
-        assert!(!text.contains("loadstring"));
-        let checked = build_fk_pose_luau_checked(7, 0.0, 0.0, 0.0).unwrap();
-        assert_eq!(checked, text);
+        let text = build_fk_pose_luau(11816, 0.0, 0.0, 0.0);
+        assert!(text.contains("PLAYER::PLAYER_PED_ID"));
+        assert!(text.contains("vise.native.handle_valid"));
+        assert!(!text.contains("pose.set"));
+        let arm = build_fk_pose_luau(40269, -75.0, 0.0, 0.0);
+        assert!(arm.contains("bone = \"skel_r_upperarm\""));
+        assert!(!arm.contains("40269"));
+    }
+
+    #[test]
+    fn batches_only_edited_bones_with_matching_weights() {
+        let code = crate::FkAnimKeyframe {
+            frame: 0,
+            bones: vec![
+                (0, [0.0; 3], 1.0, 1.0),
+                (11816, [0.0; 3], 1.2, 1.0),
+                (40269, [0.0, -75.0, 0.0], 1.0, 0.5),
+                (28252, [0.0, 0.0, -50.0], 1.0, 0.5),
+            ],
+        }
+        .to_pose_luau()
+        .unwrap();
+        assert_eq!(code.matches("pose.set_many").count(), 2);
+        assert_eq!(code.matches("bone = ").count(), 3);
+        assert!(!code.contains("skel_root"));
+        assert!(code.contains("skel_pelvis"));
+        assert!(code.contains("skel_r_forearm"));
     }
 
     #[test]
     fn yaw_90_is_a_unit_quaternion() {
-        let text = build_fk_pose_luau(1, 0.0, 90.0, 0.0);
+        let text = build_fk_pose_luau(0, 0.0, 90.0, 0.0);
         assert!(text.contains("z = "));
         assert!(text.contains("w = "));
         let q = quat_from_euler(0.0, 90.0, 0.0).unwrap();

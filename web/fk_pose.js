@@ -9,18 +9,20 @@ export const pedBones = [
   ["SKEL_Spine3", 24818, 4, [0, 0, 0.13]],
   ["SKEL_Neck_1", 39317, 5, [0, 0, 0.14]],
   ["SKEL_Head", 31086, 6, [0, 0, 0.16]],
-  ["SKEL_L_UpperArm", 45509, 5, [0.18, 0, 0.04]],
-  ["SKEL_L_Forearm", 61163, 8, [0.29, 0, 0]],
-  ["SKEL_L_Hand", 18905, 9, [0.25, 0, 0]],
-  ["SKEL_R_UpperArm", 40269, 5, [-0.18, 0, 0.04]],
-  ["SKEL_R_Forearm", 28252, 11, [-0.29, 0, 0]],
-  ["SKEL_R_Hand", 57005, 12, [-0.25, 0, 0]],
-  ["SKEL_L_Thigh", 58271, 1, [0.11, 0, -0.07]],
+  ["SKEL_L_UpperArm", 45509, 20, [-0.14, 0, 0]],
+  ["SKEL_L_Forearm", 61163, 8, [-0.28, 0, 0]],
+  ["SKEL_L_Hand", 18905, 9, [-0.25, 0, 0]],
+  ["SKEL_R_UpperArm", 40269, 21, [0.14, 0, 0]],
+  ["SKEL_R_Forearm", 28252, 11, [0.28, 0, 0]],
+  ["SKEL_R_Hand", 57005, 12, [0.25, 0, 0]],
+  ["SKEL_L_Thigh", 58271, 1, [-0.11, 0, -0.07]],
   ["SKEL_L_Calf", 63931, 14, [0, 0, -0.43]],
   ["SKEL_L_Foot", 14201, 15, [0, 0, -0.4]],
-  ["SKEL_R_Thigh", 51826, 1, [-0.11, 0, -0.07]],
+  ["SKEL_R_Thigh", 51826, 1, [0.11, 0, -0.07]],
   ["SKEL_R_Calf", 36864, 17, [0, 0, -0.43]],
   ["SKEL_R_Foot", 52301, 18, [0, 0, -0.4]],
+  ["SKEL_L_Clavicle", 64729, 5, [-0.04, 0, 0.04]],
+  ["SKEL_R_Clavicle", 10706, 5, [0.04, 0, 0.04]],
 ];
 const mul = (a, b) => [
   a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
@@ -49,6 +51,7 @@ function quaternion(b) {
 function blankBones() {
   return pedBones.map((b) => ({
     boneId: b[1],
+    boneName: b[0].toLowerCase(),
     rotDeg: [0, 0, 0],
     scale: 1,
     weight: 1,
@@ -115,6 +118,7 @@ export function mountPose(ctx, host, inspector, life) {
           const bb = b.bones[idx] || ba;
           return {
             boneId: ba.boneId,
+            boneName: ba.boneName,
             rotDeg: [0, 1, 2].map(
               (c) => ba.rotDeg[c] + (bb.rotDeg[c] - ba.rotDeg[c]) * t,
             ),
@@ -169,31 +173,31 @@ export function mountPose(ctx, host, inspector, life) {
         {
           frame: 0,
           bones: make((b) => {
-            b[11].rotDeg = [0, 25, 0];
-            b[12].rotDeg = [0, 100, -15];
+            b[11].rotDeg = [0, -25, 0];
+            b[12].rotDeg = [0, -100, -15];
           }),
         },
         {
           frame: 20,
           bones: make((b) => {
-            b[11].rotDeg = [0, 30, 10];
-            b[12].rotDeg = [0, 105, 25];
+            b[11].rotDeg = [0, -30, 10];
+            b[12].rotDeg = [0, -105, 25];
             b[13].rotDeg = [0, 0, 20];
           }),
         },
         {
           frame: 40,
           bones: make((b) => {
-            b[11].rotDeg = [0, 25, -8];
-            b[12].rotDeg = [0, 95, -25];
+            b[11].rotDeg = [0, -25, -8];
+            b[12].rotDeg = [0, -95, -25];
             b[13].rotDeg = [0, 0, -20];
           }),
         },
         {
           frame: 59,
           bones: make((b) => {
-            b[11].rotDeg = [0, 25, 0];
-            b[12].rotDeg = [0, 100, -15];
+            b[11].rotDeg = [0, -25, 0];
+            b[12].rotDeg = [0, -100, -15];
           }),
         },
       ];
@@ -203,8 +207,8 @@ export function mountPose(ctx, host, inspector, life) {
         {
           frame: 0,
           bones: make((b) => {
-            b[8].rotDeg = [0, -80, 0];
-            b[11].rotDeg = [0, 80, 0];
+            b[8].rotDeg = [0, 80, 0];
+            b[11].rotDeg = [0, -80, 0];
           }),
         },
       ];
@@ -214,29 +218,30 @@ export function mountPose(ctx, host, inspector, life) {
         {
           frame: 0,
           bones: make((b) => {
-            b[11].rotDeg = [0, 45, -25];
-            b[12].rotDeg = [0, 100, -45];
+            b[11].rotDeg = [0, -45, -25];
+            b[12].rotDeg = [0, -100, -45];
           }),
         },
         {
           frame: 24,
           bones: make((b) => {
-            b[11].rotDeg = [0, 48, -28];
-            b[12].rotDeg = [0, 106, -50];
+            b[11].rotDeg = [0, -48, -28];
+            b[12].rotDeg = [0, -106, -50];
             b[13].rotDeg = [0, 0, -10];
           }),
         },
         {
           frame: 44,
           bones: make((b) => {
-            b[11].rotDeg = [0, 45, -25];
-            b[12].rotDeg = [0, 100, -45];
+            b[11].rotDeg = [0, -45, -25];
+            b[12].rotDeg = [0, -100, -45];
           }),
         },
       ];
     }
     scrubber.max = String(totalFrames - 1);
     currentFrame = 0;
+    scrubber.value = "0";
     bones = structuredClone(keyframes[0].bones);
     renderTimeline();
     inspect();
@@ -287,10 +292,22 @@ export function mountPose(ctx, host, inspector, life) {
           action: "eval",
           payload: { code: await build() },
         });
-        if (life.alive)
-          message.textContent = result.reachable
-            ? "Pose sent to DevBridge"
-            : result.message || "DevBridge offline";
+        if (!life.alive) return;
+        const ok =
+          result.reachable &&
+          !result.error &&
+          !result.result?.error &&
+          result.ok !== false &&
+          result.result?.ok !== false &&
+          result.result?.result?.ok !== false &&
+          (result.httpStatus ?? 200) < 400;
+        message.textContent = ok
+          ? "Pose sent to DevBridge"
+          : result.error ||
+            result.result?.error ||
+            result.result?.result?.error ||
+            result.message ||
+            (result.httpStatus ? "DevBridge HTTP " + result.httpStatus : "DevBridge offline");
       }),
     ),
     button(
@@ -347,8 +364,48 @@ export function mountPose(ctx, host, inspector, life) {
     playBtn.setAttribute("aria-pressed", "false");
     seekFrame(Number(scrubber.value));
   };
-  timeline.append(playBtn, addKeyBtn, delKeyBtn, scrubber, frameReadout, keyTrack);
+  function numberField(label, value, min, max, update) {
+    const field = el("label", "muted", label + " ");
+    const input = el("input");
+    input.type = "number";
+    input.setAttribute("aria-label", label);
+    input.style.width = "4.5em";
+    input.min = String(min);
+    input.max = String(max);
+    input.value = String(value);
+    input.onchange = () => {
+      if (input.value && input.checkValidity()) update(input.valueAsNumber);
+      renderTimeline();
+    };
+    field.append(input);
+    return field;
+  }
+  const rate = numberField("FPS", fps, 1, 120, (value) => {
+    fps = value;
+  });
+  const framesField = numberField("Frames", totalFrames, 2, 600, (value) => {
+    if (value < keyframes.length) {
+      message.textContent = "Frames must cover all keyframes.";
+      return;
+    }
+    // Retime keys while keeping them distinct.
+    const ratio = (value - 1) / (totalFrames - 1);
+    let previous = -1;
+    keyframes.forEach((key, i) => {
+      key.frame = Math.min(
+        value - keyframes.length + i,
+        Math.max(previous + 1, Math.round(key.frame * ratio)),
+      );
+      previous = key.frame;
+    });
+    totalFrames = value;
+    scrubber.max = String(value - 1);
+    seekFrame(currentFrame * ratio);
+  });
+  timeline.append(rate, framesField, playBtn, addKeyBtn, delKeyBtn, scrubber, frameReadout, keyTrack);
   function renderTimeline() {
+    rate.querySelector("input").value = String(fps);
+    framesField.querySelector("input").value = String(totalFrames);
     frameReadout.textContent = `Frame ${Math.round(currentFrame)}/${totalFrames - 1} · ${keyframes.length} keys`;
     keyTrack.replaceChildren();
     for (const kf of keyframes) {
@@ -386,6 +443,19 @@ export function mountPose(ctx, host, inspector, life) {
     list.append(row);
     return row;
   });
+  const search = el("input");
+  search.type = "search";
+  search.placeholder = "Search bones";
+  search.setAttribute("aria-label", "Search bones");
+  search.oninput = () => {
+    const query = search.value.trim().toLowerCase();
+    rows.forEach((row, i) => {
+      row.hidden =
+        !pedBones[i][0].toLowerCase().includes(query) &&
+        !String(pedBones[i][1]).includes(query);
+    });
+  };
+  list.prepend(search);
   function select(i) {
     selected = i;
     inspect();
@@ -479,8 +549,11 @@ export function mountPose(ctx, host, inspector, life) {
         g.stroke();
       }
     const transforms = [];
-    positions = pedBones.map((b, i) => {
-      const parent = transforms[b[2]],
+    // Clavicles follow the original 20 joints to preserve saved bone indices.
+    function resolveJoint(i) {
+      if (transforms[i]) return transforms[i];
+      const b = pedBones[i],
+        parent = b[2] >= 0 ? resolveJoint(b[2]) : null,
         pose = bones[i],
         q = quaternion(pose),
         offset = parent
@@ -495,8 +568,9 @@ export function mountPose(ctx, host, inspector, life) {
         q: parent ? mul(parent.q, q) : q,
         scale: (parent?.scale || 1) * (1 + (pose.scale - 1) * pose.weight),
       };
-      return p;
-    });
+      return transforms[i];
+    }
+    positions = pedBones.map((_, i) => resolveJoint(i).p);
     projected = positions.map(project);
     for (let i = 1; i < pedBones.length; i++) {
       g.strokeStyle = i === selected ? "#fff" : "#58e5ee";
