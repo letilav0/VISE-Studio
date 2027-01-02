@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { el, button, scope, viewRoot, bytes, basename } from "./ui.js";
+import { el, button, copy, scope, viewRoot, bytes, basename } from "./ui.js";
 import { mountPlacements } from "./placements_view.js";
 import { guide, mountConfig } from "./config_view.js";
 import { decodeImage } from "./binary.js";
@@ -13,37 +13,85 @@ export function mount(ctx, options = {}) {
     body = el("div", "archive-content pane-scroll");
   let chain = options.archiveChain || [],
     kind = options.filterKind || "all",
+    sortBy = null,
+    sortDir = "asc",
     seq = 0,
     timer,
     placementLife,
-    configLife;
-  search.placeholder = "Search this archive";
+    configLife,
+    documentOpen = false;
+  search.placeholder = "Search archive by name, ext, or 0x hash (/)";
   search.setAttribute("aria-label", "Search archives");
   bar.append(crumbs, search, pills);
-  for (const label of [
-    "All",
-    "Archives",
-    "Models",
-    "Textures",
-    "Meta/XML",
-    "Audio",
-  ]) {
+  const pillDefs = [
+    ["all", "All"],
+    ["archive", "Archives"],
+    ["model", "Models"],
+    ["texture", "Textures"],
+    ["meta", "Meta/XML"],
+    ["audio", "Audio"],
+  ];
+  const pillButtons = new Map();
+  for (const [key, label] of pillDefs) {
     const b = button(label, () => {
-      kind =
-        {
-          Archives: "archive",
-          Models: "model",
-          Textures: "texture",
-          "Meta/XML": "meta",
-          Audio: "audio",
-        }[label] || "all";
+      kind = key;
       pills
         .querySelectorAll("button")
         .forEach((n) => n.classList.toggle("active", n === b));
       life.ready = load();
     });
-    b.classList.toggle("active", label === "All");
+    b.classList.toggle("active", key === kind);
+    pillButtons.set(key, { button: b, label });
     pills.append(b);
+  }
+  function updatePillCounts(counts) {
+    for (const [key, { button: b, label }] of pillButtons) {
+      const n = counts?.[key];
+      b.textContent =
+        typeof n === "number" ? `${label} ${n.toLocaleString()}` : label;
+    }
+  }
+  function suggestedVfsPath(e) {
+    if (e.isArchive || e.ext === "rpf") return `overrides/${e.name}`;
+    if (/^(zdr|zft|zdd|ztd|zmap|ztyp|zmt|zbn|zcd|mrf)$/i.test(e.ext || "")) {
+      return `stream/${e.name}`;
+    }
+    if (/^(awc|rel|dat)$/i.test(e.ext || "")) {
+      return `overrides/x64/audio/sfx/${e.name}`;
+    }
+    return `overrides/${e.name}`;
+  }
+  function inspectEntry(e) {
+    if (!chain.length) {
+      ctx.inspect(e.name, {
+        Type: "RPF9 Archive",
+        Entries: (e.entryCount ?? "--").toLocaleString?.() || "--",
+        Size: bytes(e.size),
+        Path: e.path || e.name,
+      });
+      return;
+    }
+    const vfsPath = suggestedVfsPath(e);
+    const actions = [
+      ["Copy VFS Path", async () => { await copy(vfsPath); ctx.toast("Copied " + vfsPath); }],
+    ];
+    if (e.hash64) {
+      actions.push(["Copy Hash64", async () => { await copy(e.hash64); ctx.toast("Copied " + e.hash64); }]);
+    }
+    if (!e.isArchive) {
+      actions.push(["Extract File", () => extract(e)]);
+    }
+    ctx.inspect(
+      e.name,
+      {
+        Type: (e.ext || e.kind || "--").toUpperCase(),
+        Category: e.kind || "--",
+        Size: bytes(e.size),
+        Hash64: e.hash64 || "--",
+        "VFS Override": vfsPath,
+      },
+      actions,
+    );
   }
   root.append(bar, body);
   ctx.stage.append(root);
@@ -99,6 +147,7 @@ export function mount(ctx, options = {}) {
     placementLife?.dispose();
     configLife?.dispose();
     const id = ++seq;
+    documentOpen = true;
     ctx.inspect(null);
     body.replaceChildren(el("div", "empty", "Reading document..."));
     try {
@@ -274,6 +323,7 @@ export function mount(ctx, options = {}) {
     placementLife?.dispose();
     configLife?.dispose();
     const id = ++seq;
+    documentOpen = true;
     body.replaceChildren(el("div", "empty", "Reading texture dictionary..."));
     try {
       const d = await ctx.invoke("studio_list_ztd_textures", args(e));
@@ -349,47 +399,115 @@ export function mount(ctx, options = {}) {
     placementLife?.dispose();
     configLife?.dispose();
     const id = ++seq;
+    documentOpen = false;
     ctx.inspect(null);
     body.classList.remove("document-open");
     pills.hidden = !chain.length;
     breadcrumbs();
+    const PAGE_SIZE = 250;
     try {
-      let entries;
+      let entries = [];
+      let total = 0;
+      let serverPaged = false;
       if (chain.length) {
         const data = await ctx.invoke("studio_rpf_tree", {
           archiveChain: chain,
           query: search.value || null,
           filterKind: kind === "all" ? null : kind,
+          sortBy,
+          sortDir,
+          offset: 0,
+          limit: PAGE_SIZE,
         });
-        entries = data.entries;
-      } else
-        entries = ctx.state.bootstrap.rpfArchives.map((a) => ({
-          ...a,
-          isArchive: true,
-          ext: "rpf",
-          kind: "archive",
-        }));
+        if (!life.alive || id !== seq) return;
+        entries = data.entries || [];
+        total = data.total ?? entries.length;
+        serverPaged = typeof data.offset === "number" && total > entries.length;
+        updatePillCounts(data.kindCounts);
+      } else {
+        updatePillCounts(null);
+        const needle = search.value.trim().toLowerCase();
+        entries = ctx.state.bootstrap.rpfArchives
+          .map((a) => ({
+            ...a,
+            isArchive: true,
+            ext: "rpf",
+            kind: "archive",
+          }))
+          .filter(
+            (e) =>
+              !/(?:\.dll|\.exe|\.xvd)$/i.test(e.name) &&
+              (!needle || e.name.toLowerCase().includes(needle)),
+          );
+        if (sortBy === "name") {
+          entries.sort((a, b) =>
+            sortDir === "desc"
+              ? b.name.localeCompare(a.name)
+              : a.name.localeCompare(b.name),
+          );
+        } else if (sortBy === "size") {
+          entries.sort((a, b) =>
+            sortDir === "desc" ? b.size - a.size : a.size - b.size,
+          );
+        }
+        total = entries.length;
+      }
       if (!life.alive || id !== seq) return;
-      const needle = search.value.trim().toLowerCase();
       const visible = entries.filter(
         (e) =>
           !/(?:\.dll|\.exe|\.xvd)$/i.test(e.name) &&
-          (!needle || e.name.toLowerCase().includes(needle)) &&
           (!chain.length || kind === "all" || e.kind === kind),
       );
-      const PAGE_SIZE = 250;
+      const effectiveTotal = serverPaged ? total : visible.length;
       const table = el("table", "archive-table"),
         thead = el("thead"),
         tr = el("tr"),
         tbody = el("tbody"),
         moreBar = el("div", "table-load-more");
       moreBar.hidden = true;
-      for (const title of ["Name", "Type", "Size", "Quick Action"])
-        tr.append(el("th", "", title));
+      const sortColumns = [
+        ["name", "Name"],
+        ["ext", "Type"],
+        ["size", "Size"],
+        [null, "Quick Action"],
+      ];
+      for (const [colKey, title] of sortColumns) {
+        const th = el("th");
+        if (colKey) {
+          const arrow =
+            sortBy === colKey ? (sortDir === "asc" ? " ▲" : " ▼") : "";
+          const btn = button(title + arrow, () => {
+            if (sortBy === colKey) {
+              if (sortDir === "asc") sortDir = "desc";
+              else {
+                sortBy = null;
+                sortDir = "asc";
+              }
+            } else {
+              sortBy = colKey;
+              sortDir = "asc";
+            }
+            life.ready = load();
+          }, "th-sort");
+          th.setAttribute(
+            "aria-sort",
+            sortBy === colKey
+              ? sortDir === "asc"
+                ? "ascending"
+                : "descending"
+              : "none",
+          );
+          th.append(btn);
+        } else {
+          th.textContent = title;
+        }
+        tr.append(th);
+      }
       thead.append(tr);
       const makeRow = (e) => {
         const row = el("tr");
         row.tabIndex = 0;
+        row.onfocus = () => inspectEntry(e);
         row.onclick = () =>
           ctx.run(() =>
             chain.length
@@ -397,10 +515,19 @@ export function mount(ctx, options = {}) {
               : ((chain = [e.path]), (life.ready = load())),
           );
         row.onkeydown = (event) => {
-          if (event.key === "Enter") row.click();
+          if (event.key === "Enter") {
+            event.preventDefault();
+            row.click();
+          } else if (event.key === "ArrowDown") {
+            event.preventDefault();
+            row.nextElementSibling?.focus();
+          } else if (event.key === "ArrowUp") {
+            event.preventDefault();
+            row.previousElementSibling?.focus();
+          }
         };
         const nameCell = el("td", "asset-table-name", e.name);
-        nameCell.title = e.name;
+        nameCell.title = e.hash64 ? `${e.name} (${e.hash64})` : e.name;
         row.append(
           nameCell,
           el("td", "muted", (e.ext || e.kind).toUpperCase()),
@@ -426,28 +553,62 @@ export function mount(ctx, options = {}) {
         return row;
       };
       let rendered = 0;
-      const appendSlice = () => {
-        const nextEnd = Math.min(visible.length, rendered + PAGE_SIZE);
-        const frag = document.createDocumentFragment();
-        for (let i = rendered; i < nextEnd; i++) frag.append(makeRow(visible[i]));
-        tbody.append(frag);
-        rendered = nextEnd;
+      let loadingMore = false;
+      const updateMoreBar = () => {
         moreBar.replaceChildren();
-        if (rendered < visible.length) {
+        if (rendered < effectiveTotal) {
           moreBar.hidden = false;
+          const loadMoreBtn = button("Load more", async () => {
+            if (loadingMore) return;
+            if (!serverPaged) {
+              appendClientSlice();
+              return;
+            }
+            loadingMore = true;
+            loadMoreBtn.disabled = true;
+            try {
+              const page = await ctx.invoke("studio_rpf_tree", {
+                archiveChain: chain,
+                query: search.value || null,
+                filterKind: kind === "all" ? null : kind,
+                sortBy,
+                sortDir,
+                offset: rendered,
+                limit: PAGE_SIZE,
+              });
+              if (!life.alive || id !== seq) return;
+              const frag = document.createDocumentFragment();
+              for (const item of page.entries || []) frag.append(makeRow(item));
+              tbody.append(frag);
+              rendered += (page.entries || []).length;
+              updateMoreBar();
+            } catch (err) {
+              if (life.alive) ctx.toast(String(err.message || err));
+            } finally {
+              loadingMore = false;
+            }
+          });
           moreBar.append(
             el(
               "span",
               "muted",
-              `Showing ${rendered.toLocaleString()} of ${visible.length.toLocaleString()} entries`,
+              `Showing ${rendered.toLocaleString()} of ${effectiveTotal.toLocaleString()} entries`,
             ),
-            button("Load more", appendSlice),
+            loadMoreBtn,
           );
         } else {
           moreBar.hidden = true;
         }
       };
-      appendSlice();
+      const appendClientSlice = () => {
+        const nextEnd = Math.min(visible.length, rendered + PAGE_SIZE);
+        const frag = document.createDocumentFragment();
+        for (let i = rendered; i < nextEnd; i++) frag.append(makeRow(visible[i]));
+        tbody.append(frag);
+        rendered = nextEnd;
+        updateMoreBar();
+      };
+      appendClientSlice();
       table.append(thead, tbody);
       body.replaceChildren();
       if (!chain.length) {
@@ -477,8 +638,41 @@ export function mount(ctx, options = {}) {
         body.append(quick, el("h2", "", "Raw RPF9 Archives"));
       }
       body.append(table, moreBar);
-      if (!visible.length)
-        body.append(el("div", "empty", "No matching archive entries."));
+      if (!visible.length) {
+        const empty = el("div", "empty");
+        empty.append(
+          el(
+            "p",
+            "",
+            search.value.trim() || kind !== "all"
+              ? `No archive entries match "${search.value.trim() || kind}".`
+              : "This archive has no entries.",
+          ),
+        );
+        const recovery = el("div", "card-actions");
+        if (search.value.trim() || kind !== "all") {
+          recovery.append(
+            button("Clear filters", () => {
+              search.value = "";
+              kind = "all";
+              for (const [k, { button: b }] of pillButtons) {
+                b.classList.toggle("active", k === "all");
+              }
+              life.ready = load();
+            }),
+          );
+        }
+        if (chain.length) {
+          recovery.append(
+            button("Up to parent", () => {
+              chain = chain.slice(0, -1);
+              life.ready = load();
+            }),
+          );
+        }
+        if (recovery.childElementCount) empty.append(recovery);
+        body.append(empty);
+      }
     } catch (err) {
       if (life.alive && id === seq)
         body.replaceChildren(
@@ -491,8 +685,32 @@ export function mount(ctx, options = {}) {
   }
   search.oninput = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => (life.ready = load()), 180);
+    timer = setTimeout(() => (life.ready = load()), 120);
   };
+  search.onkeydown = (event) => {
+    if (event.key === "Escape" && search.value) {
+      event.preventDefault();
+      search.value = "";
+      life.ready = load();
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      body.querySelector(".archive-table tbody tr")?.focus();
+    }
+  };
+  life.on(document, "keydown", (event) => {
+    if (documentOpen) return;
+    const tag = event.target?.tagName;
+    const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    if (((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") || (!inInput && event.key === "/")) {
+      event.preventDefault();
+      search.focus();
+      search.select();
+    } else if (!inInput && event.key === "Backspace" && chain.length) {
+      event.preventDefault();
+      chain = chain.slice(0, -1);
+      life.ready = load();
+    }
+  });
   life.add(() => {
     ++seq;
     placementLife?.dispose();

@@ -1213,8 +1213,23 @@ kbd {
 .archive-table tr {
   cursor: pointer;
 }
-.archive-table tbody tr:hover {
+.archive-table tbody tr:hover,
+.archive-table tbody tr:focus-visible {
   background: var(--accent-soft);
+}
+.th-sort {
+  background: transparent !important;
+  border: 0 !important;
+  padding: 0;
+  min-height: 0;
+  font: inherit;
+  color: inherit;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.th-sort:hover {
+  color: var(--fg);
+  box-shadow: none !important;
 }
 .asset-table-name {
   font-weight: 500;

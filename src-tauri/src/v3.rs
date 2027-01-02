@@ -29,7 +29,133 @@ pub struct RpfSession {
     pub game: PathBuf,
     // The session owns the game root and keys. Dropping it retires every chain.
     archives: Mutex<VecDeque<(Vec<String>, Arc<Archive>)>>,
+    tree_index: Mutex<VecDeque<(Vec<String>, Arc<IndexedArchive>)>>,
     ztd_cache: Mutex<VecDeque<((Vec<String>, usize), Arc<(String, Vec<texture::Texture>)>)>>,
+}
+
+#[derive(Clone)]
+pub struct IndexedArchiveEntry {
+    pub entry_index: usize,
+    pub name: String,
+    pub name_lower: String,
+    pub hash64: String,
+    pub ext: String,
+    pub kind: &'static str,
+    pub size: u64,
+    pub is_archive: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveKindCounts {
+    pub all: usize,
+    pub archive: usize,
+    pub model: usize,
+    pub texture: usize,
+    pub meta: usize,
+    pub audio: usize,
+    pub other: usize,
+}
+
+pub struct IndexedArchive {
+    pub entries: Vec<IndexedArchiveEntry>,
+    pub kind_counts: ArchiveKindCounts,
+}
+
+impl IndexedArchive {
+    fn from_entries(entries: Vec<IndexedArchiveEntry>) -> Self {
+        let mut counts = ArchiveKindCounts {
+            all: entries.len(),
+            ..ArchiveKindCounts::default()
+        };
+        for e in &entries {
+            match e.kind {
+                "archive" => counts.archive += 1,
+                "model" => counts.model += 1,
+                "texture" => counts.texture += 1,
+                "meta" => counts.meta += 1,
+                "audio" => counts.audio += 1,
+                _ => counts.other += 1,
+            }
+        }
+        Self {
+            entries,
+            kind_counts: counts,
+        }
+    }
+
+    pub fn query(
+        &self,
+        query: Option<&str>,
+        filter_kind: Option<&str>,
+        sort_by: Option<&str>,
+        sort_dir: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> (usize, Vec<RpfEntryDto>) {
+        let q = query.unwrap_or("").trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        let kind_filter = filter_kind.unwrap_or("").trim().to_ascii_lowercase();
+        let mut matched: Vec<&IndexedArchiveEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                if !kind_filter.is_empty() && kind_filter != "all" && e.kind != kind_filter {
+                    return false;
+                }
+                if tokens.is_empty() {
+                    return true;
+                }
+                tokens.iter().all(|tok| {
+                    let clean = tok.strip_prefix("0x").unwrap_or(tok);
+                    e.name_lower.contains(tok)
+                        || e.ext.eq_ignore_ascii_case(tok)
+                        || (!clean.is_empty() && e.hash64.contains(clean))
+                })
+            })
+            .collect();
+
+        let desc = sort_dir.is_some_and(|d| d.eq_ignore_ascii_case("desc"));
+        match sort_by.unwrap_or("").to_ascii_lowercase().as_str() {
+            "size" => matched.sort_unstable_by(|a, b| {
+                let ord = a.size.cmp(&b.size).then_with(|| a.name_lower.cmp(&b.name_lower));
+                if desc { ord.reverse() } else { ord }
+            }),
+            "ext" | "type" => matched.sort_unstable_by(|a, b| {
+                let ord = a.ext.cmp(&b.ext).then_with(|| a.name_lower.cmp(&b.name_lower));
+                if desc { ord.reverse() } else { ord }
+            }),
+            "name" => matched.sort_unstable_by(|a, b| {
+                let ord = b.is_archive.cmp(&a.is_archive).then_with(|| a.name_lower.cmp(&b.name_lower));
+                if desc {
+                    a.is_archive.cmp(&b.is_archive).then_with(|| b.name_lower.cmp(&a.name_lower))
+                } else {
+                    ord
+                }
+            }),
+            _ => {}
+        }
+
+        let total = matched.len();
+        let start = offset.min(total);
+        let end = match limit {
+            Some(lim) => start.saturating_add(lim).min(total),
+            None => total,
+        };
+        let items = matched[start..end]
+            .iter()
+            .map(|e| RpfEntryDto {
+                entry_index: e.entry_index,
+                name: e.name.clone(),
+                hash64: e.hash64.clone(),
+                ext: e.ext.clone(),
+                kind: e.kind.into(),
+                size: e.size,
+                is_archive: e.is_archive,
+            })
+            .collect();
+        (total, items)
+    }
 }
 
 #[derive(Clone)]
@@ -124,6 +250,10 @@ pub struct RpfTreeResponse {
     pub archive_chain: Vec<String>,
     pub breadcrumbs: Vec<CrumbDto>,
     pub total: usize,
+    pub unfiltered_total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub kind_counts: ArchiveKindCounts,
     pub entries: Vec<RpfEntryDto>,
 }
 
@@ -273,6 +403,7 @@ pub fn set_game_dir(state: &StudioState, path: &Path) -> Result<(), String> {
     let mut textures = state.model_textures.lock().map_err(|e| e.to_string())?;
     if let Some(old) = session.take() {
         old.archives.lock().map_err(|e| e.to_string())?.clear();
+        old.tree_index.lock().map_err(|e| e.to_string())?.clear();
         old.ztd_cache.lock().map_err(|e| e.to_string())?.clear();
     }
     *root = Some(canon);
@@ -299,6 +430,7 @@ pub fn session(state: &StudioState, game: &Path) -> Result<Arc<RpfSession>, Stri
         exe: Arc::new(exe),
         game: game.to_path_buf(),
         archives: Mutex::default(),
+        tree_index: Mutex::default(),
         ztd_cache: Mutex::default(),
     });
     *slot = Some(Arc::clone(&built));
@@ -845,34 +977,62 @@ fn find_entry(exe: &Exe, names: &Names, archive: &Archive, token: &str) -> Resul
     Err(format!("no entry named {token}"))
 }
 
-pub fn tree(session: &RpfSession, chain: &[String], query: Option<&str>, filter_kind: Option<&str>) -> Result<RpfTreeResponse, String> {
+fn cached_indexed_archive(session: &RpfSession, chain: &[String]) -> Result<Arc<IndexedArchive>, String> {
+    const MAX_TREE_INDEXES: usize = 16;
+    {
+        let mut cache = session.tree_index.lock().map_err(|e| e.to_string())?;
+        if let Some(i) = cache.iter().position(|(key, _)| key.as_slice() == chain) {
+            let hit = cache.remove(i).unwrap();
+            let idx = Arc::clone(&hit.1);
+            cache.push_front(hit);
+            return Ok(idx);
+        }
+    }
     let archive = cached_chain(session, chain)?;
-    let walked = chain.to_vec();
     let names = vise_vicerpf::nameset::bundled();
-    let q = query.unwrap_or("").trim().to_ascii_lowercase();
-    let kind_filter = filter_kind.unwrap_or("").trim().to_ascii_lowercase();
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(archive.entries.len());
     for (index, entry) in archive.entries.iter().enumerate() {
         let (_, ext, file) = entry_names(&session.exe, names, entry);
         let is_archive = entry.ty == Some(0) && archive.is_archive(entry);
         let kind = if is_archive { "archive" } else { kind_of(&ext) };
-        if !q.is_empty() && !file.to_ascii_lowercase().contains(&q) {
-            continue;
-        }
-        if !kind_filter.is_empty() && kind_filter != "all" && kind != kind_filter {
-            continue;
-        }
-        entries.push(RpfEntryDto {
+        let name_lower = file.to_ascii_lowercase();
+        entries.push(IndexedArchiveEntry {
             entry_index: index,
             name: file,
+            name_lower,
             hash64: format!("0x{:016x}", entry.name),
             ext,
-            kind: kind.into(),
+            kind,
             size: entry.size,
             is_archive,
         });
     }
-    let total = entries.len();
+    let built = Arc::new(IndexedArchive::from_entries(entries));
+    let mut cache = session.tree_index.lock().map_err(|e| e.to_string())?;
+    if let Some(i) = cache.iter().position(|(key, _)| key.as_slice() == chain) {
+        let existing = cache.remove(i).unwrap();
+        let idx = Arc::clone(&existing.1);
+        cache.push_front(existing);
+        return Ok(idx);
+    }
+    cache.push_front((chain.to_vec(), Arc::clone(&built)));
+    cache.truncate(MAX_TREE_INDEXES);
+    Ok(built)
+}
+
+pub fn tree_paged(
+    session: &RpfSession,
+    chain: &[String],
+    query: Option<&str>,
+    filter_kind: Option<&str>,
+    sort_by: Option<&str>,
+    sort_dir: Option<&str>,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<RpfTreeResponse, String> {
+    let indexed = cached_indexed_archive(session, chain)?;
+    let walked = chain.to_vec();
+    let (total, entries) = indexed.query(query, filter_kind, sort_by, sort_dir, offset, limit);
     let mut breadcrumbs = Vec::new();
     for i in 0..walked.len() {
         let label = walked[i].rsplit(['\\', '/']).next().unwrap_or(&walked[i]).to_string();
@@ -881,12 +1041,21 @@ pub fn tree(session: &RpfSession, chain: &[String], query: Option<&str>, filter_
             archive_chain: walked[..=i].to_vec(),
         });
     }
+    let effective_limit = limit.unwrap_or(total);
     Ok(RpfTreeResponse {
         archive_chain: walked,
         breadcrumbs,
         total,
+        unfiltered_total: indexed.kind_counts.all,
+        offset,
+        limit: effective_limit,
+        kind_counts: indexed.kind_counts.clone(),
         entries,
     })
+}
+
+pub fn tree(session: &RpfSession, chain: &[String], query: Option<&str>, filter_kind: Option<&str>) -> Result<RpfTreeResponse, String> {
+    tree_paged(session, chain, query, filter_kind, None, None, 0, None)
 }
 
 pub fn read_entry(session: &RpfSession, chain: &[String], entry_index: usize) -> Result<(Archive, Entry, Vec<u8>, String, String), String> {
@@ -1938,13 +2107,26 @@ pub async fn studio_rpf_tree(
     archive_chain: Vec<String>,
     query: Option<String>,
     filter_kind: Option<String>,
+    sort_by: Option<String>,
+    sort_dir: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
     state: tauri::State<'_, StudioState>,
 ) -> Result<RpfTreeResponse, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let game = game_from(&state)?;
         let session = session(&state, &game)?;
-        tree(&session, &archive_chain, query.as_deref(), filter_kind.as_deref())
+        tree_paged(
+            &session,
+            &archive_chain,
+            query.as_deref(),
+            filter_kind.as_deref(),
+            sort_by.as_deref(),
+            sort_dir.as_deref(),
+            offset.unwrap_or(0),
+            limit,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2510,6 +2692,63 @@ mod package_tests {
             assert_eq!(nested_rel(&chain, &format!("dir/car.{ext}")), format!("stream/car.{ext}"));
         }
         assert_ne!(nested_rel(&chain, "one.meta"), nested_rel(&chain, "two.meta"));
+    }
+
+    #[test]
+    fn indexed_archive_supports_multitoken_hash_sort_and_paging() {
+        let entries = vec![
+            IndexedArchiveEntry {
+                entry_index: 0,
+                name: "vehicles.rpf".into(),
+                name_lower: "vehicles.rpf".into(),
+                hash64: "0x1111222233334444".into(),
+                ext: "rpf".into(),
+                kind: "archive",
+                size: 5000,
+                is_archive: true,
+            },
+            IndexedArchiveEntry {
+                entry_index: 1,
+                name: "comet.zft".into(),
+                name_lower: "comet.zft".into(),
+                hash64: "0xdeadbeef12345678".into(),
+                ext: "zft".into(),
+                kind: "model",
+                size: 2048,
+                is_archive: false,
+            },
+            IndexedArchiveEntry {
+                entry_index: 2,
+                name: "engine.awc".into(),
+                name_lower: "engine.awc".into(),
+                hash64: "0x9999888877776666".into(),
+                ext: "awc".into(),
+                kind: "audio",
+                size: 8192,
+                is_archive: false,
+            },
+        ];
+        let idx = IndexedArchive::from_entries(entries);
+        assert_eq!(idx.kind_counts.all, 3);
+        assert_eq!(idx.kind_counts.archive, 1);
+        assert_eq!(idx.kind_counts.model, 1);
+        assert_eq!(idx.kind_counts.audio, 1);
+
+        // Multi-token + hash search
+        let (total, hits) = idx.query(Some("comet zft"), None, None, None, 0, Some(10));
+        assert_eq!(total, 1);
+        assert_eq!(hits[0].name, "comet.zft");
+
+        let (total_h, hits_h) = idx.query(Some("0xdeadbeef"), None, None, None, 0, Some(10));
+        assert_eq!(total_h, 1);
+        assert_eq!(hits_h[0].entry_index, 1);
+
+        // Size sort desc + pagination
+        let (total_s, page0) = idx.query(None, None, Some("size"), Some("desc"), 0, Some(2));
+        assert_eq!(total_s, 3);
+        assert_eq!(page0.len(), 2);
+        assert_eq!(page0[0].name, "engine.awc");
+        assert_eq!(page0[1].name, "vehicles.rpf");
     }
 
     #[test]

@@ -461,63 +461,93 @@ export async function demoInvoke(command, args = {}) {
         boundsMax: [160, 130, 95],
         entities: placements,
       };
-    case "studio_rpf_tree":
+    case "studio_rpf_tree": {
+      const allEntries = [
+        {
+          name: "vehicles.rpf",
+          hash64: "0x1111222233334444",
+          ext: "rpf",
+          kind: "archive",
+          isArchive: true,
+          entryIndex: 0,
+          size: 44820123,
+        },
+        {
+          name: "comet.zft",
+          hash64: "0x2222333344445555",
+          ext: "zft",
+          kind: "model",
+          entryIndex: 1,
+          size: 1820400,
+        },
+        {
+          name: "city_props.zdr",
+          hash64: "0x3333444455556666",
+          ext: "zdr",
+          kind: "model",
+          entryIndex: 2,
+          size: 612400,
+        },
+        {
+          name: "handling.meta",
+          hash64: "0x4444555566667777",
+          ext: "meta",
+          kind: "meta",
+          entryIndex: 3,
+          size: 84200,
+        },
+        {
+          name: "downtown.zmap",
+          hash64: "0x5555666677778888",
+          ext: "zmap",
+          kind: "meta",
+          entryIndex: 4,
+          size: 32400,
+        },
+        {
+          name: "vehicle_badges.ztd",
+          hash64: "0x6666777788889999",
+          ext: "ztd",
+          kind: "texture",
+          entryIndex: 5,
+          size: 954200,
+        },
+        {
+          name: "engine.awc",
+          hash64: "0x777788889999aaaa",
+          ext: "awc",
+          kind: "audio",
+          entryIndex: 6,
+          size: 245000,
+        },
+      ];
+      const tokens = String(args.query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const kindFilter = args.filterKind && args.filterKind !== "all" ? args.filterKind : null;
+      let filtered = allEntries.filter((e) => {
+        if (kindFilter && e.kind !== kindFilter) return false;
+        return tokens.every((tok) => {
+          const clean = tok.replace(/^0x/, "");
+          return e.name.toLowerCase().includes(tok) || e.ext === tok || (clean && e.hash64.includes(clean));
+        });
+      });
+      const desc = args.sortDir === "desc";
+      if (args.sortBy === "size") {
+        filtered.sort((a, b) => (desc ? b.size - a.size : a.size - b.size));
+      } else if (args.sortBy === "ext") {
+        filtered.sort((a, b) => (desc ? b.ext.localeCompare(a.ext) : a.ext.localeCompare(b.ext)));
+      }
+      const offset = args.offset || 0;
+      const limit = args.limit || filtered.length;
       return {
         archiveChain: args.archiveChain,
-        total: 7,
-        entries: [
-          {
-            name: "vehicles.rpf",
-            ext: "rpf",
-            kind: "archive",
-            isArchive: true,
-            entryIndex: 0,
-            size: 44820123,
-          },
-          {
-            name: "comet.zft",
-            ext: "zft",
-            kind: "model",
-            entryIndex: 1,
-            size: 1820400,
-          },
-          {
-            name: "city_props.zdr",
-            ext: "zdr",
-            kind: "model",
-            entryIndex: 2,
-            size: 612400,
-          },
-          {
-            name: "handling.meta",
-            ext: "meta",
-            kind: "meta",
-            entryIndex: 3,
-            size: 84200,
-          },
-          {
-            name: "downtown.zmap",
-            ext: "zmap",
-            kind: "meta",
-            entryIndex: 4,
-            size: 32400,
-          },
-          {
-            name: "vehicle_badges.ztd",
-            ext: "ztd",
-            kind: "texture",
-            entryIndex: 5,
-            size: 954200,
-          },
-          {
-            name: "engine.awc",
-            ext: "awc",
-            kind: "audio",
-            entryIndex: 6,
-            size: 245000,
-          },
-        ],
+        total: filtered.length,
+        unfilteredTotal: allEntries.length,
+        offset,
+        limit,
+        kindCounts: { all: 7, archive: 1, model: 2, texture: 1, meta: 2, audio: 1, other: 0 },
+        entries: filtered.slice(offset, offset + limit),
       };
+    }
     case "studio_read_rpf_xml":
       return {
         name: args.entryIndex === 4 ? "downtown.zmap" : "handling.meta",

@@ -88,7 +88,7 @@ export function mount(ctx) {
       channel = c;
       paintChannels();
       updatePixels();
-      draw();
+      paint();
     });
     b.setAttribute("aria-label", `${c} channel`);
     channels.append(b);

@@ -25,7 +25,7 @@ export function mountPlacements(ctx, host, data) {
     if (reveal) rows.get(selected)?.scrollIntoView({block:"nearest"});
     root.dataset.selected = String(selected);
     edit(entity);
-    draw();
+    paint();
   }
   function edit(entity) {
     editor.hidden = false;
@@ -142,7 +142,7 @@ export function mountPlacements(ctx, host, data) {
     for (let i = 0; i < limit; i++) frag.append(makeRow(matched[i]));
     tbody.append(frag);
     updateMoreBar();
-    draw();
+    paint();
   }
   function draw() {
     if (!life.alive || drawFrame) return;
@@ -150,8 +150,10 @@ export function mountPlacements(ctx, host, data) {
   }
   function paint() {
     drawFrame = 0;
-    const w = canvasW || canvas.clientWidth, h = canvasH || canvas.clientHeight;
+    const w = canvas.clientWidth || canvasW, h = canvas.clientHeight || canvasH;
     if (!life.alive || !w || !h) return;
+    canvasW = w;
+    canvasH = h;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const cw = Math.round(w * dpr), ch = Math.round(h * dpr);
     if (canvas.width !== cw || canvas.height !== ch) {
@@ -173,11 +175,15 @@ export function mountPlacements(ctx, host, data) {
   }
   life.on(search, "input", () => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => fill(true), 150);
+    if (entities.length <= 500) {
+      fill(true);
+    } else {
+      searchTimer = setTimeout(() => fill(true), 120);
+    }
   });
   life.on(canvas,"pointerdown",e=>{drag={x:e.clientX,y:e.clientY,moved:0};canvas.setPointerCapture(e.pointerId);});
   life.on(canvas,"pointermove",e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.moved+=Math.abs(dx)+Math.abs(dy);drag.x=e.clientX;drag.y=e.clientY;pan[0]+=dx;pan[1]+=dy;draw();});
-  life.on(canvas,"pointerup",e=>{if(drag&&drag.moved<5){const r=canvas.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;const nearest=points.map(p=>({...p,d:Math.hypot(p.p[0]-x,p.p[1]-y)})).sort((a,b)=>a.d-b.d)[0];if(nearest?.d<12)select(nearest.e,true);}drag=null;});
+  life.on(canvas,"pointerup",e=>{if(drag&&drag.moved<5){if(canvas.clientWidth!==canvasW||canvas.clientHeight!==canvasH){canvasW=canvas.clientWidth;canvasH=canvas.clientHeight;paint();}const r=canvas.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;const nearest=points.map(p=>({...p,d:Math.hypot(p.p[0]-x,p.p[1]-y)})).sort((a,b)=>a.d-b.d)[0];if(nearest?.d<12)select(nearest.e,true);}drag=null;});
   life.on(canvas,"pointercancel",()=>drag=null);
   life.on(canvas,"wheel",e=>{e.preventDefault(); const old=zoom;zoom=Math.max(.2,Math.min(50,zoom*Math.exp(-e.deltaY*.001)));const r=canvas.getBoundingClientRect(); const x=e.clientX-r.left-r.width/2,y=e.clientY-r.top-r.height/2;pan=[x-(x-pan[0])*zoom/old,y-(y-pan[1])*zoom/old];root.dataset.zoom=String(zoom);draw();},{passive:false});
   const observer=new ResizeObserver((entries)=>{const rect=entries[entries.length-1]?.contentRect;if(rect){canvasW=rect.width;canvasH=rect.height;}draw();});
