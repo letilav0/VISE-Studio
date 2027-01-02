@@ -1,11 +1,29 @@
 // SPDX-License-Identifier: MIT
-import { basename, button, el, notice, scope, viewRoot } from "./ui.js";
+import { basename, button, copy, el, notice, scope, viewRoot } from "./ui.js";
 
 const tabs = [
   ["weapon", "Custom Weapon", "studio_stage_custom_weapon", "Stage Custom Weapon"],
   ["props", "Body Prop & Add-on Prop", "studio_stage_body_prop_script", "Stage Body Prop"],
   ["timecycle", "TimeCycle & Atmosphere", "studio_stage_timecycle_preset", "Stage TimeCycle Preset"],
   ["modshop", "Vehicle Modshop Kit", "studio_stage_modshop_kit", "Stage Modshop Kit"],
+  ["labels", "Text Labels (labels/)", "studio_stage_labels", "Stage Text Labels"],
+  ["overrides", "Override Path Helper", "studio_stage_vfs_override", "Stage VFS Override"],
+];
+
+const GTA_LANGUAGES = [
+  ["american", "American / English (fallback)"],
+  ["french", "French (french.json)"],
+  ["german", "German (german.json)"],
+  ["italian", "Italian (italian.json)"],
+  ["spanish", "Spanish (spanish.json)"],
+  ["portuguese", "Portuguese (portuguese.json)"],
+  ["polish", "Polish (polish.json)"],
+  ["russian", "Russian (russian.json)"],
+  ["korean", "Korean (korean.json)"],
+  ["chinese", "Chinese Trad. (chinese.json)"],
+  ["chinesesimp", "Chinese Simp. (chinesesimp.json)"],
+  ["japanese", "Japanese (japanese.json)"],
+  ["mexican", "Mexican Spanish (mexican.json)"],
 ];
 
 function attachField(container, label, input) {
@@ -191,10 +209,12 @@ function timecycle(form) {
   };
 }
 
-function modshop(form, { update }) {
+function modshop(form, { life, ctx, update }) {
   const identity = fields(form);
   const vehicle = input(identity, "Vehicle spawn name", "emerus");
   const name = input(identity, "Kit name", "Coastal Street Kit");
+  const loadOrder = number(identity, "Load order (optional)", 0, -1000000, 1000000, 1);
+  loadOrder.required = false;
   const parts = el("div", "field-group");
   const rows = new Map();
   function addPart() {
@@ -217,21 +237,351 @@ function modshop(form, { update }) {
     parts.append(row);
     updateButtons();
   }
+  const itemsWrap = el("details", "card");
+  itemsWrap.append(el("summary", "", "Catalogue item clones (items[] — VISE 1.4)"));
+  itemsWrap.append(
+    el(
+      "p",
+      "muted",
+      "Clone stock catalogue items (item, price, and unlock rows) for add-on vehicles or custom parts (up to 64).",
+    ),
+  );
+  const itemsList = el("div", "field-group");
+  const itemRows = new Map();
+  function addItemRow() {
+    const row = el("div", "encode-fields");
+    const item = input(row, "New item name or 0x hash", "mycar_vented_hood");
+    const copyFrom = input(row, "Copy template item", "0xae64ac90");
+    const prices = input(row, "Prices template (optional)", "Defaults to copy");
+    prices.required = false;
+    const kit = input(row, "Kit / part hash (optional)", "0x1a2b3c4d");
+    kit.required = false;
+    const price = input(row, "Override price (optional)", "Keep template", "number");
+    price.required = false;
+    price.min = "0";
+    price.max = "100000000";
+    const remove = button("Remove item", () => {
+      itemRows.delete(row);
+      row.remove();
+      updateButtons();
+      update();
+    });
+    row.append(remove);
+    itemRows.set(row, { item, copyFrom, prices, kit, price, remove });
+    itemsList.append(row);
+    updateButtons();
+  }
+  const addItem = button("Add catalogue item", () => {
+    addItemRow();
+    update();
+  });
+  itemsWrap.append(itemsList, addItem);
+
   function updateButtons() {
     add.disabled = rows.size >= 64;
-    for (const row of rows.values()) row.remove.disabled = rows.size === 1;
+    addItem.disabled = itemRows.size >= 64;
+    for (const row of rows.values()) row.remove.disabled = rows.size === 1 && itemRows.size === 0;
   }
   const add = button("Add part", () => {
     addPart();
     update();
   });
-  form.append(parts, add);
+
+  // Raw .modshop.json validator & importer
+  const rawBox = el("details", "card");
+  rawBox.append(el("summary", "", "Validate / Stage existing .modshop.json"));
+  const rawStem = input(rawBox, "Output filename stem (modshop/<stem>.modshop.json)", "mycar");
+  rawStem.required = false;
+  const rawArea = el("textarea", "json-editor mono pane-scroll");
+  rawArea.rows = 6;
+  rawArea.spellcheck = false;
+  rawArea.placeholder =
+    '{\n  "schema": "vise.modshop.v1",\n  "id": "mycar",\n  "items": [{ "item": "mycar_item", "copy": "0x6f41c811", "price": 4500 }]\n}';
+  rawArea.setAttribute("aria-label", "Raw modshop JSON");
+  const rawReport = el("div", "validation-list");
+  const rawActions = el("div", "toolbar");
+  rawActions.append(
+    button("Validate JSON", () =>
+      ctx.run(async () => {
+        const res = await ctx.invoke("studio_validate_modshop_json", {
+          rawJson: rawArea.value,
+        });
+        if (!life.alive) return;
+        rawReport.replaceChildren();
+        const badge = el(
+          "div",
+          "notice " + (res.ok ? "ok" : "error"),
+          res.ok
+            ? `Valid vise.modshop.v1 · id=${res.id} · ${res.partCount} part(s), ${res.itemCount} item(s), ${res.tabCount} tab(s)`
+            : `${res.errors.length} error(s) found`,
+        );
+        rawReport.append(badge);
+        for (const err of res.errors || []) rawReport.append(el("div", "finding is-error", err));
+        for (const warn of res.warnings || []) rawReport.append(el("div", "finding is-warn", warn));
+        if (res.resolvedHashes?.length) {
+          rawReport.append(
+            el(
+              "div",
+              "mono muted",
+              "JOAAT32: " +
+                res.resolvedHashes
+                  .slice(0, 8)
+                  .map((h) => `${h.input}=${h.hashHex}`)
+                  .join(" · "),
+            ),
+          );
+        }
+      }),
+    ),
+    button(
+      "Stage Validated .modshop.json",
+      () =>
+        ctx.run(async () => {
+          const dto = await ctx.invoke("studio_stage_modshop_raw", {
+            fileStem: rawStem.value.trim(),
+            rawJson: rawArea.value,
+          });
+          await ctx.refreshStaged();
+          if (!life.alive) return;
+          rawReport.replaceChildren(el("div", "notice ok", `Staged ${dto.title} (${dto.target})`));
+          ctx.toast(`Staged ${dto.title}`);
+        }),
+      "accent",
+    ),
+  );
+  rawBox.append(rawArea, rawActions, rawReport);
+
+  form.append(parts, add, itemsWrap, rawBox);
   addPart();
   return () => ({
-    vehicle: vehicle.value, name: name.value,
+    vehicle: vehicle.value,
+    name: name.value,
+    loadOrder: Number.isFinite(loadOrder.valueAsNumber) ? loadOrder.valueAsNumber : 0,
     parts: Array.from(rows.values(), ({ slot, label, price }) => ({
-      slot: slot.value, label: label.value, price: price.valueAsNumber,
+      slot: slot.value,
+      label: label.value,
+      price: price.valueAsNumber,
     })),
+    items: Array.from(itemRows.values(), ({ item, copyFrom, prices, kit, price }) => ({
+      item: item.value,
+      copy: copyFrom.value,
+      prices: prices.value.trim() || null,
+      kit: kit.value.trim() || null,
+      price: price.value.trim() === "" ? null : price.valueAsNumber,
+    })),
+  });
+}
+
+function joaat32Js(text) {
+  let h = 0 >>> 0;
+  const low = text.toLowerCase();
+  for (let i = 0; i < low.length; i++) {
+    h = (h + (low.charCodeAt(i) & 0xff)) >>> 0;
+    h = (h + (h << 10)) >>> 0;
+    h = (h ^ (h >>> 6)) >>> 0;
+  }
+  h = (h + (h << 3)) >>> 0;
+  h = (h ^ (h >>> 11)) >>> 0;
+  h = (h + (h << 15)) >>> 0;
+  return "0x" + h.toString(16).padStart(8, "0");
+}
+
+function labelsTab(form, { life, ctx, update }) {
+  const header = fields(form);
+  const langSelect = select(header, "Target language archive", [
+    ...GTA_LANGUAGES,
+    ["custom", "Custom language stem…"],
+  ]);
+  const customLang = input(header, "Custom language stem", "american");
+  customLang.required = false;
+  langSelect.onchange = () => {
+    const isCustom = langSelect.value === "custom";
+    customLang.parentElement.hidden = !isCustom;
+    customLang.disabled = !isCustom;
+    customLang.required = isCustom;
+    update();
+  };
+  langSelect.onchange();
+
+  const list = el("div", "field-group");
+  const rows = new Map();
+  const encoder = new TextEncoder();
+
+  function addRow(initialKey = "", initialText = "") {
+    const row = el("div", "encode-fields label-entry-row");
+    const key = input(row, "Label key (name or 0x8hex)", "mycar_name");
+    key.value = initialKey;
+    const text = input(row, "Display text (1–511 UTF-8 bytes)", "Pfister Comet Custom");
+    text.value = initialText;
+    const meta = el("div", "mono muted label-meta");
+    const refreshMeta = () => {
+      const k = key.value.trim();
+      const hash = /^0x[0-9a-f]{8}$/i.test(k) ? k.toLowerCase() : k ? joaat32Js(k) : "--";
+      const byteLen = encoder.encode(text.value).length;
+      const flag =
+        byteLen > 511
+          ? " · OVER 511B LIMIT"
+          : byteLen > 255
+            ? " · >255B (_SET_TEXT_LABEL fallback)"
+            : "";
+      meta.textContent = `JOAAT32 ${hash} · ${byteLen}/511 B${flag}`;
+      meta.classList.toggle("is-error", byteLen > 511);
+      meta.classList.toggle("is-warn", byteLen > 255 && byteLen <= 511);
+    };
+    key.addEventListener("input", refreshMeta);
+    text.addEventListener("input", refreshMeta);
+    refreshMeta();
+    const remove = button("Remove", () => {
+      rows.delete(row);
+      row.remove();
+      syncButtons();
+      update();
+    });
+    row.append(meta, remove);
+    rows.set(row, { key, text, remove });
+    list.append(row);
+    syncButtons();
+  }
+
+  function syncButtons() {
+    for (const r of rows.values()) r.remove.disabled = rows.size === 1;
+  }
+
+  const controls = el("div", "toolbar");
+  const validationBox = el("div", "validation-list");
+  controls.append(
+    button("Add label entry", () => {
+      addRow();
+      update();
+    }),
+    button("Validate labels", () =>
+      ctx.run(async () => {
+        const payload = read();
+        const rawObj = Object.fromEntries(payload.entries.map((e) => [e.key, e.text]));
+        const res = await ctx.invoke("studio_validate_labels_json", {
+          language: payload.language,
+          rawJson: JSON.stringify(rawObj, null, 2),
+        });
+        if (!life.alive) return;
+        validationBox.replaceChildren();
+        validationBox.append(
+          el(
+            "div",
+            "notice " + (res.ok ? "ok" : "error"),
+            res.ok
+              ? `Valid labels/${res.language}.json · ${res.entryCount} entry(s) · ${res.byteSize} bytes`
+              : `${res.errors.length} error(s) in labels/${res.language}.json`,
+          ),
+        );
+        for (const err of res.errors || []) validationBox.append(el("div", "finding is-error", err));
+        for (const warn of res.warnings || []) validationBox.append(el("div", "finding is-warn", warn));
+      }),
+    ),
+  );
+  form.append(
+    el(
+      "p",
+      "muted",
+      "Packages merge labels/american.json first, then labels/<language>.json for the active game language. Keys accept printable ASCII names (auto-hashed JOAAT32) or 0x + 8 hex digits.",
+    ),
+    list,
+    controls,
+    validationBox,
+  );
+  addRow("mycar_name", "Pfister Comet Custom");
+
+  function read() {
+    const language =
+      langSelect.value === "custom" ? customLang.value.trim() : langSelect.value;
+    return {
+      language,
+      entries: Array.from(rows.values(), ({ key, text }) => ({
+        key: key.value.trim(),
+        text: text.value,
+      })),
+    };
+  }
+  return read;
+}
+
+function overridesTab(form, { life, ctx, update }) {
+  const top = fields(form);
+  const kind = select(top, "Override type", [
+    ["stream", "Streaming Model / Anim (.zft, .zdr, .ztd, .zcd, .mrf)"],
+    ["texture", "Texture Pool Override (.dgtex)"],
+    ["audio", "Audio Bank / Metadata (.awc, .rel)"],
+    ["mount", "Virtual Mount Config (common:/data/...)"],
+    ["range", "Byte Range Patch (ranges/ranges.json)"],
+  ]);
+  const assetInput = input(
+    top,
+    "Stock asset name, hex key, or virtual path",
+    "comet.zft or common:/data/handling.meta",
+  );
+  const mode = select(top, "Mode", [
+    ["replace", "Replace stock asset"],
+    ["addon", "Add-on (brand new asset)"],
+  ]);
+  const localFile = picker(top, { life, ctx, update }, "Local file to stage (optional)", "*");
+  const resolvedBox = el("div", "override-result card");
+  const resolvedPath = el("code", "mono");
+  const resolvedLayer = el("div", "muted");
+  const resolvedHashes = el("div", "mono muted");
+  const resolvedNotes = el("div", "validation-list");
+  const copyBtn = button("Copy target path", () =>
+    ctx.run(async () => {
+      if (!lastTarget) return;
+      await copy(lastTarget);
+      ctx.toast("Copied " + lastTarget);
+    }),
+  );
+  resolvedBox.append(
+    el("div", "eyebrow", "RESOLVED VISE PACKAGE TARGET"),
+    resolvedPath,
+    resolvedLayer,
+    resolvedHashes,
+    copyBtn,
+    resolvedNotes,
+  );
+  form.append(resolvedBox);
+
+  let lastTarget = "";
+  let resolveSeq = 0;
+  async function resolveNow() {
+    const req = ++resolveSeq;
+    try {
+      const res = await ctx.invoke("studio_resolve_override_path", {
+        kind: kind.value,
+        input: assetInput.value,
+        isAddon: mode.value === "addon",
+      });
+      if (!life.alive || req !== resolveSeq) return;
+      lastTarget = res.targetRelPath || "";
+      resolvedPath.textContent = lastTarget || "--";
+      resolvedLayer.textContent = res.runtimeLayer || "";
+      resolvedHashes.textContent = `JOAAT32 ${res.joaat32Hex} · Murmur3-64 ${res.murmur64Hex}`;
+      resolvedNotes.replaceChildren();
+      if (res.sidecarHint) {
+        resolvedNotes.append(el("div", "finding is-info", "Sidecar: " + res.sidecarHint));
+      }
+      for (const w of res.warnings || []) resolvedNotes.append(el("div", "finding is-warn", w));
+      for (const n of res.notes || []) resolvedNotes.append(el("div", "finding", n));
+    } catch (e) {
+      if (life.alive && req === resolveSeq) {
+        resolvedPath.textContent = String(e.message || e);
+      }
+    }
+  }
+  kind.addEventListener("change", resolveNow);
+  mode.addEventListener("change", resolveNow);
+  assetInput.addEventListener("input", resolveNow);
+  assetInput.value = "comet.zft";
+  resolveNow();
+
+  return () => ({
+    targetRelPath: lastTarget,
+    filePath: localFile() || "",
+    kind: kind.value,
   });
 }
 
@@ -248,7 +598,14 @@ export function mount(stage, ctx, options = {}) {
   let generation = 0;
   let timer;
   const tabButtons = new Map();
-  const builders = { weapon, props, timecycle, modshop };
+  const builders = {
+    weapon,
+    props,
+    timecycle,
+    modshop,
+    labels: labelsTab,
+    overrides: overridesTab,
+  };
   let ready;
 
   function show(tab) {
@@ -262,8 +619,19 @@ export function mount(stage, ctx, options = {}) {
     const form = el("form", "card");
     const preview = el("pre", "mono pane-scroll");
     const previewBox = el("details");
-    previewBox.open = kind !== "timecycle";
-    previewBox.append(el("summary", "", kind === "modshop" ? "JSON preview" : "Luau preview"), preview);
+    previewBox.open = kind !== "timecycle" && kind !== "overrides";
+    previewBox.append(
+      el(
+        "summary",
+        "",
+        kind === "modshop" || kind === "labels"
+          ? "JSON preview"
+          : kind === "overrides"
+            ? "Staging summary"
+            : "Luau preview",
+      ),
+      preview,
+    );
     const status = notice("");
     status.setAttribute("role", "status");
     let revision = 0;
@@ -271,6 +639,21 @@ export function mount(stage, ctx, options = {}) {
     function update() {
       const current = ++revision;
       clearTimeout(timer);
+      if (kind === "labels") {
+        const data = read();
+        const obj = Object.fromEntries(
+          data.entries.filter((e) => e.key).map((e) => [e.key, e.text]),
+        );
+        preview.textContent = JSON.stringify(obj, null, 2) + "\n";
+        return;
+      }
+      if (kind === "overrides") {
+        const data = read();
+        preview.textContent = data.targetRelPath
+          ? `Package path: ${data.targetRelPath}\nSource file:  ${data.filePath || "(choose a local file to stage)"}`
+          : "Enter an asset name or virtual path above.";
+        return;
+      }
       if (!form.checkValidity()) {
         preview.textContent = "Complete the required fields to preview the output.";
         return;
@@ -297,7 +680,23 @@ export function mount(stage, ctx, options = {}) {
       status.textContent = "";
       ready = (async () => {
         try {
-          const result = await ctx.invoke(command, { req: read() });
+          const payload = read();
+          let invokeArgs;
+          if (kind === "labels") {
+            invokeArgs = { language: payload.language, entries: payload.entries };
+          } else if (kind === "overrides") {
+            if (!payload.filePath) {
+              throw new Error("Choose a local file to stage into " + (payload.targetRelPath || "the package") + ".");
+            }
+            invokeArgs = {
+              targetRelPath: payload.targetRelPath,
+              filePath: payload.filePath,
+              kind: payload.kind,
+            };
+          } else {
+            invokeArgs = { req: payload };
+          }
+          const result = await ctx.invoke(command, invokeArgs);
           await ctx.refreshStaged();
           if (!life.alive || generation !== tabId) return;
           const entries = Array.isArray(result) ? result : [result];

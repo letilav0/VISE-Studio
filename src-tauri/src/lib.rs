@@ -8,6 +8,7 @@ mod catalog_data;
 mod v5_anim;
 mod v5_workbench;
 mod v6_addons;
+mod v7_authoring;
 
 pub use commands::run_self_test;
 pub use state::{APP_NAME, APP_VERSION, GAME_BUILD};
@@ -103,6 +104,14 @@ pub fn run() {
             v5_anim::studio_anim_live_sync,
             v5_anim::studio_build_fk_pose_luau,
             v5_anim::studio_stage_fk_pose,
+            v7_authoring::studio_validate_labels_json,
+            v7_authoring::studio_stage_labels,
+            v7_authoring::studio_validate_modshop_json,
+            v7_authoring::studio_stage_modshop_raw,
+            v7_authoring::studio_resolve_override_path,
+            v7_authoring::studio_stage_vfs_override,
+            v7_authoring::studio_validate_staged_package,
+            v7_authoring::studio_validate_package_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VISE Studio");

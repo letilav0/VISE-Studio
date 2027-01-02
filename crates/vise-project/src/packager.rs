@@ -16,7 +16,26 @@ use crate::project::{validate_relative, StudioProject};
 pub const GAME_BUILD: &str = "1.0.2.1";
 pub const MOD_SCHEMA: &str = "vise.mod.v1";
 
+/// Runtime package caps matching `core/include/vise/mod_package.hpp` and `plugins/luau/src/luau_config.hpp` (VISE 1.4).
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub const MAX_CORE_FILES: usize = 2048;
+pub const MAX_CORE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_ASSET_FILES: usize = 4096;
+pub const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_SCRIPTS: usize = 512;
+pub const MAX_MODSHOP_FILES: usize = 64;
+
 const BLOCKED_EXT: &[&str] = &["exe", "bat", "ps1", "cmd", "com", "scr"];
+
+/// Returns `true` when `rel` belongs to VISE's game-asset subsystem tier
+/// (`stream/`, `textures/`, `patches/`, `overrides/`, `ranges/`, `tables/`, `entries/`, `labels/`).
+pub fn is_asset_tier_path(rel: &str) -> bool {
+    let first = rel.split('/').next().unwrap_or("");
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "stream" | "textures" | "patches" | "overrides" | "ranges" | "tables" | "entries" | "labels"
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct PackageRequest {
@@ -98,12 +117,56 @@ pub fn package(req: PackageRequest) -> PackageBuild {
         Ok(text) => text,
         Err(err) => return failed(&req.output, err),
     };
+    if manifest.len() > MAX_MANIFEST_BYTES {
+        return failed(&req.output, "vise.mod.json exceeds the 64 KiB runtime limit");
+    }
+    let mut core_files: usize = 1; // vise.mod.json
+    let mut core_bytes: u64 = manifest.len() as u64;
+    let mut asset_files: usize = 0;
+    let mut asset_bytes: u64 = 0;
+    let mut script_count: usize = 0;
+    let mut modshop_count: usize = 0;
+    for (rel, bytes) in &staged {
+        let sz = bytes.len() as u64;
+        if is_asset_tier_path(rel) {
+            asset_files += 1;
+            asset_bytes = asset_bytes.saturating_add(sz);
+        } else {
+            core_files += 1;
+            core_bytes = core_bytes.saturating_add(sz);
+        }
+        let low = rel.to_ascii_lowercase();
+        if low.starts_with("scripts/") && low.ends_with(".luau") {
+            script_count += 1;
+        }
+        if low.starts_with("modshop/") && low.ends_with(".modshop.json") {
+            modshop_count += 1;
+        }
+    }
+    if core_files > MAX_CORE_FILES {
+        return failed(&req.output, format!("core payload exceeds {MAX_CORE_FILES} files ({core_files})"));
+    }
+    if core_bytes > MAX_CORE_BYTES {
+        return failed(&req.output, format!("core payload exceeds 512 MiB ({core_bytes} bytes)"));
+    }
+    if asset_files > MAX_ASSET_FILES {
+        return failed(&req.output, format!("asset-tier payload exceeds {MAX_ASSET_FILES} files ({asset_files})"));
+    }
+    if asset_bytes > MAX_ASSET_BYTES {
+        return failed(&req.output, format!("asset-tier payload exceeds 2 GiB ({asset_bytes} bytes)"));
+    }
+    if script_count > MAX_SCRIPTS {
+        return failed(&req.output, format!("package exceeds VISE 1.4 cap of {MAX_SCRIPTS} scripts ({script_count})"));
+    }
+    if modshop_count > MAX_MODSHOP_FILES {
+        return failed(&req.output, format!("package exceeds cap of {MAX_MODSHOP_FILES} .modshop.json files ({modshop_count})"));
+    }
     let manifest_name = format!("{}/vise.mod.json", req.id);
     let mut entries = vec![(manifest_name, manifest.into_bytes())];
     for (rel, bytes) in staged {
         entries.push((format!("{}/{}", req.id, rel), bytes));
     }
-    if entries.len() > 4096 {
+    if entries.len() > MAX_CORE_FILES + MAX_ASSET_FILES {
         return failed(&req.output, "package has too many entries");
     }
     let zip = write_stored_zip(&entries);
@@ -163,21 +226,26 @@ pub fn archive_path(rel: &str) -> Result<String, String> {
         format!("stream/{rest}")
     } else if let Some(rest) = rel.strip_prefix("mods/textures/") {
         format!("textures/{rest}")
-    } else if let Some(rest) = rel.strip_prefix("scripts/") {
-        format!("scripts/{rest}")
-    } else if let Some(rest) = rel.strip_prefix("presets/") {
-        format!("presets/{rest}")
-    } else if let Some(rest) = rel.strip_prefix("addon/") {
-        format!("addon/{rest}")
+    } else if let Some(rest) = rel.strip_prefix("mods/modshop/") {
+        format!("modshop/{rest}")
     } else if rel.starts_with("stream/")
         || rel.starts_with("textures/")
         || rel.starts_with("scripts/")
         || rel.starts_with("presets/")
         || rel.starts_with("addon/")
+        || rel.starts_with("modshop/")
+        || rel.starts_with("labels/")
+        || rel.starts_with("overrides/")
+        || rel.starts_with("patches/")
+        || rel.starts_with("ranges/")
+        || rel.starts_with("tables/")
+        || rel.starts_with("entries/")
     {
         rel.to_string()
     } else {
-        return Err(format!("asset '{rel}' is outside stream/textures/scripts/presets/addon"));
+        return Err(format!(
+            "asset '{rel}' is outside VISE package directories (stream/textures/scripts/presets/addon/modshop/labels/overrides/patches/ranges/tables/entries)"
+        ));
     };
     validate_relative(&mapped).map_err(|e| e.to_string())?;
     Ok(mapped)
@@ -189,6 +257,8 @@ pub fn build_manifest(req: &PackageRequest, staged: &[(String, Vec<u8>)]) -> Res
     let mut scripts = Vec::new();
     let mut presets = Vec::new();
     let mut addon = Vec::new();
+    let mut modshop = Vec::new();
+    let mut labels = Vec::new();
     for (rel, _) in staged {
         if rel.starts_with("stream/") {
             stream.push(rel.clone());
@@ -200,9 +270,17 @@ pub fn build_manifest(req: &PackageRequest, staged: &[(String, Vec<u8>)]) -> Res
             presets.push(rel.clone());
         } else if rel.starts_with("addon/") {
             addon.push(rel.clone());
+        } else if rel.starts_with("modshop/") && rel.to_ascii_lowercase().ends_with(".modshop.json") {
+            modshop.push(rel.clone());
+        } else if rel.starts_with("labels/") && rel.to_ascii_lowercase().ends_with(".json") {
+            labels.push(rel.clone());
         }
     }
-    let entry = scripts.iter().find(|p| p.to_ascii_lowercase().ends_with(".luau")).cloned();
+    let entry = scripts
+        .iter()
+        .find(|p| p.eq_ignore_ascii_case("scripts/main.luau"))
+        .or_else(|| scripts.iter().find(|p| p.to_ascii_lowercase().ends_with(".luau")))
+        .cloned();
     if let Some(entry) = &entry {
         if !valid_entry_path(entry) {
             return Err(format!("entry '{entry}' is invalid"));
@@ -222,6 +300,12 @@ pub fn build_manifest(req: &PackageRequest, staged: &[(String, Vec<u8>)]) -> Res
         "addon": addon,
         "load_order": 0,
     });
+    if !modshop.is_empty() {
+        value["modshop"] = json!(modshop);
+    }
+    if !labels.is_empty() {
+        value["labels"] = json!(labels);
+    }
     if let Some(entry) = entry {
         value["entry"] = Value::String(entry);
     }
@@ -514,5 +598,48 @@ mod tests {
         assert!(allowed.dto.ok, "{:?}", allowed.dto.errors);
         let _ = fs::remove_file(allowed.path.replace('/', "\\"));
         let _ = fs::remove_file(&allowed.path);
+    }
+
+    #[test]
+    fn supports_v14_labels_modshop_and_512_script_cap() {
+        let dir = std::env::temp_dir().join(format!("vise-v14-pkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("v14.zip");
+        let built = package(PackageRequest {
+            id: "v14_pack".into(),
+            name: "V14 Pack".into(),
+            version: "1.4.0".into(),
+            author: "letilav".into(),
+            allow_executables: false,
+            output: out.clone(),
+            files: vec![
+                ("labels/american.json".into(), br#"{"mycar":"My Car"}"#.to_vec()),
+                ("modshop/kit.modshop.json".into(), br#"{"schema":"vise.modshop.v1","id":"kit","items":[{"item":"mycar","copy":"0x6f41c811"}]}"#.to_vec()),
+                ("overrides/common/data/handling.meta".into(), b"<xml/>".to_vec()),
+                ("scripts/main.luau".into(), b"return {}\n".to_vec()),
+            ],
+        });
+        assert!(built.dto.ok, "{:?}", built.dto.errors);
+        assert!(is_asset_tier_path("labels/american.json"));
+        assert!(is_asset_tier_path("overrides/common/data/handling.meta"));
+        assert!(!is_asset_tier_path("scripts/main.luau"));
+        assert!(!is_asset_tier_path("modshop/kit.modshop.json"));
+
+        // Over 512 scripts must be rejected.
+        let too_many_scripts: Vec<(String, Vec<u8>)> = (0..=MAX_SCRIPTS)
+            .map(|i| (format!("scripts/s_{i}.luau"), b"return {}\n".to_vec()))
+            .collect();
+        let rejected = package(PackageRequest {
+            id: "too_many".into(),
+            name: "Too Many".into(),
+            version: "1.0.0".into(),
+            author: "test".into(),
+            allow_executables: false,
+            output: dir.join("reject.zip"),
+            files: too_many_scripts,
+        });
+        assert!(!rejected.dto.ok);
+        assert!(rejected.dto.errors[0].contains("512 scripts"), "{:?}", rejected.dto.errors);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

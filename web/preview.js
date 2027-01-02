@@ -664,6 +664,159 @@ export async function demoInvoke(command, args = {}) {
       return { fps: 60, frameTimeMs: 16.67, preview: true };
     case "studio_devbridge_eval":
       return "Browser preview: Luau evaluation requires a live Runner.";
+    case "studio_validate_labels_json": {
+      const lang = (args.language || "american").toLowerCase();
+      try {
+        const parsed = JSON.parse(args.rawJson || "{}");
+        const count = Object.keys(parsed).length;
+        return {
+          ok: true,
+          language: lang,
+          entryCount: count,
+          byteSize: (args.rawJson || "").length,
+          entries: [],
+          errors: [],
+          warnings: [],
+          formattedJson: JSON.stringify(parsed, null, 2) + "\n",
+        };
+      } catch (e) {
+        return {
+          ok: false,
+          language: lang,
+          entryCount: 0,
+          byteSize: 0,
+          entries: [],
+          errors: [String(e.message || e)],
+          warnings: [],
+          formattedJson: "",
+        };
+      }
+    }
+    case "studio_stage_labels":
+      return stage(
+        "labels",
+        `${args.language || "american"}.json`,
+        `${args.entries?.length || 0} labels`,
+        "Labels editor",
+      );
+    case "studio_validate_modshop_json": {
+      try {
+        const parsed = JSON.parse(args.rawJson || "{}");
+        return {
+          ok: parsed.schema === "vise.modshop.v1" || parsed.version === 1,
+          id: parsed.id || "modshop",
+          schema: parsed.schema || "vise.modshop.v1",
+          tabCount: parsed.tabs?.length || 0,
+          itemCount: parsed.items?.length || 0,
+          partCount: parsed.parts?.length || 0,
+          labelCount: parsed.labels?.length || 0,
+          resolvedHashes: [],
+          errors:
+            parsed.schema === "vise.modshop.v1" || parsed.version === 1
+              ? []
+              : ["Missing schema 'vise.modshop.v1'"],
+          warnings: [],
+          formattedJson: JSON.stringify(parsed, null, 2) + "\n",
+        };
+      } catch (e) {
+        return {
+          ok: false,
+          id: "",
+          schema: "",
+          tabCount: 0,
+          itemCount: 0,
+          partCount: 0,
+          labelCount: 0,
+          resolvedHashes: [],
+          errors: [String(e.message || e)],
+          warnings: [],
+          formattedJson: "",
+        };
+      }
+    }
+    case "studio_stage_modshop_raw":
+      return stage(
+        "modshop",
+        `${args.fileStem || "kit"}.modshop.json`,
+        "Validated modshop JSON",
+        "Modshop JSON validator",
+      );
+    case "studio_resolve_override_path": {
+      const inp = String(args.input || "").trim();
+      const target =
+        args.kind === "texture"
+          ? `textures/${inp.replace(/^0x/i, "").toUpperCase()}.dgtex`
+          : args.kind === "audio"
+            ? `overrides/x64/audio/sfx/${inp || "sound.awc"}`
+            : args.kind === "mount"
+              ? `overrides/${inp.replace(":/", "/")}`
+              : args.kind === "range"
+                ? "ranges/ranges.json"
+                : args.isAddon
+                  ? `stream/addon/${inp || "asset.zdr"}`
+                  : `stream/${inp || "asset.zdr"}`;
+      return {
+        ok: !!inp,
+        kind: args.kind || "stream",
+        targetRelPath: target,
+        runtimeLayer: args.kind === "texture" ? "vise-textures" : "vise-vfs",
+        joaat32Hex: "0x1a2b3c4d",
+        murmur64Hex: "0x1234abcd5678ef01",
+        sidecarHint: args.isAddon ? `${target}.like` : null,
+        notes: ["Synthetic preview resolution."],
+        warnings: [],
+      };
+    }
+    case "studio_stage_vfs_override":
+      return stage(
+        args.kind || "override",
+        (args.targetRelPath || "override").split("/").pop(),
+        args.targetRelPath || "overrides/",
+        args.filePath || "Local file",
+      );
+    case "studio_validate_staged_package":
+    case "studio_validate_package_dir": {
+      const coreBytes = staged.reduce((s, c) => s + (c.sizeBytes || 0), 0);
+      const id = args.modName || "my-vise-mod";
+      const manifest = JSON.stringify(
+        {
+          schema: "vise.mod.v1",
+          id,
+          name: args.meta?.name || id,
+          version: args.meta?.version || "1.0.0",
+          load_order: args.meta?.loadOrder || 0,
+        },
+        null,
+        2,
+      );
+      return {
+        ok: true,
+        packageId: id,
+        fileCount: staged.length + 1,
+        budget: {
+          coreBytes,
+          coreBytesLimit: 512 * 1024 * 1024,
+          coreFiles: staged.length + 1,
+          coreFilesLimit: 2048,
+          assetBytes: 0,
+          assetBytesLimit: 2 * 1024 * 1024 * 1024,
+          assetFiles: 0,
+          assetFilesLimit: 4096,
+          scriptCount: staged.filter((c) => c.kind === "script" || c.kind === "weapon").length,
+          scriptLimit: 512,
+          modshopCount: staged.filter((c) => c.kind === "modshop").length,
+          modshopLimit: 64,
+          labelFileCount: staged.filter((c) => c.kind === "labels").length,
+          labelEntryCount: 0,
+          labelEntryLimit: 4096,
+          manifestBytes: manifest.length,
+          manifestBytesLimit: 65536,
+        },
+        errors: [],
+        warnings: [],
+        manifestJson: manifest,
+      };
+    }
     default:
       throw Error(command + " requires the desktop backend.");
   }

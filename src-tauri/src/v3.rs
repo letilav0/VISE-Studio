@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::collections::VecDeque;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use vicerpf_core::exe::Exe;
 use vicerpf_core::names::Names;
 use vicerpf_core::rpf::{Archive, Entry};
@@ -1397,7 +1397,21 @@ end
     Ok(true)
 }
 
-fn package_files(state: &StudioState, active: Option<&RpfSession>, id: &str) -> Result<Package, String> {
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageMeta {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub load_order: Option<i64>,
+}
+
+pub(crate) fn build_staged_package_map(
+    state: &StudioState,
+    active: Option<&RpfSession>,
+    id: &str,
+    meta: Option<&PackageMeta>,
+) -> Result<Package, String> {
     validate_mod_id(id)?;
     let staged = state.staged.lock().map_err(|e| e.to_string())?.clone();
     let mut files = Package::new();
@@ -1424,7 +1438,11 @@ fn package_files(state: &StudioState, active: Option<&RpfSession>, id: &str) -> 
         if rel.contains(':') || rel.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Err(format!("invalid package path {rel}"));
         }
-        if !rel.starts_with("overrides/") && !rel.starts_with("stream/") && matches!(
+        let in_known_root = matches!(
+            rel.split('/').next().unwrap_or(""),
+            "overrides" | "stream" | "textures" | "scripts" | "modshop" | "labels" | "ranges" | "tables" | "entries" | "patches" | "presets"
+        );
+        if !in_known_root && matches!(
             rel.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str(),
             "meta" | "xml" | "pso" | "ymt" | "rpf"
         ) {
@@ -1454,30 +1472,83 @@ fn package_files(state: &StudioState, active: Option<&RpfSession>, id: &str) -> 
         }
     }
     let has_scripts = add_scripts(&mut files)?;
+    let modshop_paths: Vec<String> = files
+        .keys()
+        .filter(|k| k.starts_with("modshop/") && k.to_ascii_lowercase().ends_with(".modshop.json"))
+        .cloned()
+        .collect();
+    if modshop_paths.len() > vise_project::packager::MAX_MODSHOP_FILES {
+        return Err(format!(
+            "package has {} .modshop.json files (cap is {})",
+            modshop_paths.len(),
+            vise_project::packager::MAX_MODSHOP_FILES
+        ));
+    }
+    let display_name = meta
+        .and_then(|m| m.name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id);
+    let version = meta
+        .and_then(|m| m.version.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1.0.0");
+    let load_order = meta.and_then(|m| m.load_order).unwrap_or(0);
+    if !(-1_000_000..=1_000_000).contains(&load_order) {
+        return Err("load_order must be between -1000000 and 1000000".into());
+    }
     let mut manifest = serde_json::json!({
         "schema": "vise.mod.v1",
         "id": id,
-        "name": id,
-        "version": "1.0.0",
+        "name": display_name,
+        "version": version,
+        "load_order": load_order,
     });
+    if let Some(author) = meta.and_then(|m| m.author.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+        manifest["author"] = author.into();
+    }
     if has_scripts {
         manifest["entry"] = "scripts/main.luau".into();
     }
+    if !modshop_paths.is_empty() {
+        manifest["modshop"] = serde_json::json!(modshop_paths);
+    }
     let json = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    if json.len() > 64 * 1024 {
+    if json.len() > vise_project::packager::MAX_MANIFEST_BYTES {
         return Err("manifest exceeds the 64 KiB runtime limit".into());
     }
     files.insert("vise.mod.json".into(), json);
     Ok(files)
 }
 
-fn install_files(state: &StudioState, active: Option<&RpfSession>, runner: &Path, mod_name: &str) -> Result<InstallResultDto, String> {
+#[allow(dead_code)]
+fn package_files(state: &StudioState, active: Option<&RpfSession>, id: &str) -> Result<Package, String> {
+    build_staged_package_map(state, active, id, None)
+}
+
+fn install_files_with_meta(
+    state: &StudioState,
+    active: Option<&RpfSession>,
+    runner: &Path,
+    mod_name: &str,
+    meta: Option<&PackageMeta>,
+) -> Result<InstallResultDto, String> {
     validate_mod_id(mod_name)?;
     let mod_dir = runner.join("packages").join(mod_name);
     if active.is_some_and(|session| mod_dir.starts_with(&session.game)) {
         return Err("refusing to write inside the stock game folder".into());
     }
-    let files = package_files(state, active, mod_name)?;
+    let files = build_staged_package_map(state, active, mod_name, meta)?;
+    let report = crate::v7_authoring::validate_package_map(mod_name, &files, None);
+    if !report.ok {
+        let first = report
+            .errors
+            .first()
+            .map(|e| e.message.as_str())
+            .unwrap_or("package validation failed");
+        return Err(format!("Package validation failed: {first}"));
+    }
     for (rel, bytes) in &files {
         let dest = mod_dir.join(rel);
         fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -1490,8 +1561,19 @@ fn install_files(state: &StudioState, active: Option<&RpfSession>, runner: &Path
     })
 }
 
-pub fn install(state: &StudioState, session: &RpfSession, runner: &Path, mod_name: &str) -> Result<InstallResultDto, String> {
-    let mut result = install_files(state, Some(session), runner, mod_name)?;
+#[allow(dead_code)]
+fn install_files(state: &StudioState, active: Option<&RpfSession>, runner: &Path, mod_name: &str) -> Result<InstallResultDto, String> {
+    install_files_with_meta(state, active, runner, mod_name, None)
+}
+
+pub fn install_with_meta(
+    state: &StudioState,
+    session: Option<&RpfSession>,
+    runner: &Path,
+    mod_name: &str,
+    meta: Option<&PackageMeta>,
+) -> Result<InstallResultDto, String> {
+    let mut result = install_files_with_meta(state, session, runner, mod_name, meta)?;
     result.reload = match crate::commands::devbridge_ping().connected {
         true => crate::commands::devbridge_reload().unwrap_or_else(|err| err),
         false => "DevBridge offline".into(),
@@ -1499,8 +1581,27 @@ pub fn install(state: &StudioState, session: &RpfSession, runner: &Path, mod_nam
     Ok(result)
 }
 
-pub fn export_zip(state: &StudioState, mod_name: &str, out: &Path) -> Result<u64, String> {
-    let files = package_files(state, None, mod_name)?;
+#[allow(dead_code)]
+pub fn install(state: &StudioState, session: &RpfSession, runner: &Path, mod_name: &str) -> Result<InstallResultDto, String> {
+    install_with_meta(state, Some(session), runner, mod_name, None)
+}
+
+pub fn export_zip_with_meta(
+    state: &StudioState,
+    mod_name: &str,
+    out: &Path,
+    meta: Option<&PackageMeta>,
+) -> Result<u64, String> {
+    let files = build_staged_package_map(state, None, mod_name, meta)?;
+    let report = crate::v7_authoring::validate_package_map(mod_name, &files, None);
+    if !report.ok {
+        let first = report
+            .errors
+            .first()
+            .map(|e| e.message.as_str())
+            .unwrap_or("package validation failed");
+        return Err(format!("Package validation failed: {first}"));
+    }
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1515,6 +1616,11 @@ pub fn export_zip(state: &StudioState, mod_name: &str, out: &Path) -> Result<u64
     }
     zip.finish().map_err(|e| e.to_string())?;
     Ok(fs::metadata(out).map(|m| m.len()).unwrap_or(0))
+}
+
+#[allow(dead_code)]
+pub fn export_zip(state: &StudioState, mod_name: &str, out: &Path) -> Result<u64, String> {
+    export_zip_with_meta(state, mod_name, out, None)
 }
 
 pub fn glb_bytes(name: &str, ds: &[Drawable]) -> Result<Vec<u8>, String> {
@@ -2148,14 +2254,14 @@ pub fn studio_clear_staged(state: tauri::State<'_, StudioState>) -> Result<Vec<S
 pub async fn studio_install_staged(
     runner_path: String,
     mod_name: String,
+    meta: Option<PackageMeta>,
     state: tauri::State<'_, StudioState>,
 ) -> Result<InstallResultDto, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         validate_mod_id(&mod_name)?;
-        let game = game_from(&state)?;
-        let session = session(&state, &game)?;
-        install(&state, &session, Path::new(&runner_path), &mod_name)
+        let active = game_from(&state).ok().and_then(|game| session(&state, &game).ok());
+        install_with_meta(&state, active.as_deref(), Path::new(&runner_path), &mod_name, meta.as_ref())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2165,6 +2271,7 @@ pub async fn studio_install_staged(
 pub async fn studio_export_staged_zip(
     mod_name: String,
     out_path: Option<String>,
+    meta: Option<PackageMeta>,
     state: tauri::State<'_, StudioState>,
 ) -> Result<ExportResult, String> {
     validate_mod_id(&mod_name)?;
@@ -2174,9 +2281,11 @@ pub async fn studio_export_staged_zip(
     };
     let state = state.inner().clone();
     let shown = dest.display().to_string();
-    let size = tauri::async_runtime::spawn_blocking(move || export_zip(&state, &mod_name, &dest))
-        .await
-        .map_err(|e| e.to_string())??;
+    let size = tauri::async_runtime::spawn_blocking(move || {
+        export_zip_with_meta(&state, &mod_name, &dest, meta.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(ExportResult {
         saved: true,
         path: Some(shown),

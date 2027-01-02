@@ -53,7 +53,12 @@ pub struct TimeCyclePresetRequest {
 pub struct ModshopKitRequest {
     vehicle: String,
     name: String,
+    #[serde(default)]
     parts: Vec<ModshopPart>,
+    #[serde(default)]
+    items: Vec<ModshopItemInput>,
+    #[serde(default)]
+    load_order: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +67,19 @@ struct ModshopPart {
     slot: String,
     label: String,
     price: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModshopItemInput {
+    item: String,
+    copy: String,
+    #[serde(default)]
+    prices: Option<String>,
+    #[serde(default)]
+    kit: Option<String>,
+    #[serde(default)]
+    price: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -325,8 +343,14 @@ fn build_modshop(req: &ModshopKitRequest) -> Result<(String, String)> {
     let name = label(&req.name, "Kit name", 64)?;
     let kit = format!("kit_{}", slug(&name, 48)?);
     let model_hash = format!("0x{:016X}", vise_hash::murmur3_x64_128_low64(&model));
-    if !(1..=64).contains(&req.parts.len()) {
+    if req.parts.is_empty() && req.items.is_empty() {
+        return Err("Add 1–64 parts or 1–64 catalogue items.".into());
+    }
+    if req.parts.len() > 64 {
         return Err("Add 1–64 parts.".into());
+    }
+    if req.items.len() > 64 {
+        return Err("Add at most 64 catalogue items.".into());
     }
     let parts = req
         .parts
@@ -348,6 +372,31 @@ fn build_modshop(req: &ModshopKitRequest) -> Result<(String, String)> {
             }))
         })
         .collect::<Result<Vec<_>>>()?;
+    let items = req
+        .items
+        .iter()
+        .map(|item| {
+            let item_key = item.item.trim();
+            let copy_key = item.copy.trim();
+            if item_key.is_empty() || copy_key.is_empty() {
+                return Err("Each catalogue item requires both 'item' and 'copy'.".into());
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("item".into(), json!(item_key));
+            obj.insert("copy".into(), json!(copy_key));
+            if let Some(p) = item.prices.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("prices".into(), json!(p));
+            }
+            if let Some(k) = item.kit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("kit".into(), json!(k));
+            }
+            if let Some(price) = item.price {
+                bounded("Item price", f64::from(price), 0., 100_000_000.)?;
+                obj.insert("price".into(), json!(price));
+            }
+            Ok(Value::Object(obj))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let labels: Vec<_> = parts
         .iter()
         .map(|part| {
@@ -357,17 +406,28 @@ fn build_modshop(req: &ModshopKitRequest) -> Result<(String, String)> {
             })
         })
         .collect();
-    let document = json!({
-        "schema": "vise.modshop.v1", "id": kit, "models": [model_hash],
-        "tab": { "id": kit, "label": name },
-        "tabs": [{ "id": kit, "label": name }],
-        "labels": labels,
-        "parts": parts,
-    });
-    Ok((
-        format!("modshop/{kit}.modshop.json"),
-        serde_json::to_string_pretty(&document).map_err(|e| e.to_string())? + "\n",
-    ))
+    let mut doc = serde_json::Map::new();
+    doc.insert("schema".into(), json!("vise.modshop.v1"));
+    doc.insert("id".into(), json!(kit));
+    if let Some(lo) = req.load_order.filter(|&v| v != 0) {
+        doc.insert("load_order".into(), json!(lo));
+    }
+    doc.insert("models".into(), json!([model_hash]));
+    if !parts.is_empty() {
+        doc.insert("tab".into(), json!({ "id": kit, "label": name }));
+        doc.insert("tabs".into(), json!([{ "id": kit, "label": name }]));
+        doc.insert("labels".into(), json!(labels));
+        doc.insert("parts".into(), json!(parts));
+    }
+    if !items.is_empty() {
+        doc.insert("items".into(), json!(items));
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())? + "\n";
+    let check = crate::v7_authoring::validate_modshop_json(&text);
+    if !check.ok {
+        return Err(check.errors.join(" "));
+    }
+    Ok((format!("modshop/{kit}.modshop.json"), text))
 }
 
 const BODY_PROP: &str = include_str!("../assets/body_prop.luau");
@@ -1721,6 +1781,8 @@ mod tests {
                     price: 125,
                 },
             ],
+            items: Vec::new(),
+            load_order: None,
         };
         let (path, text) = build_modshop(&req).unwrap();
         assert_eq!(path, "modshop/kit_road_kit.modshop.json");

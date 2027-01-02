@@ -215,13 +215,30 @@ impl StudioProject {
 
     pub fn list_asset_files(&self) -> ProjectResult<Vec<(String, Vec<u8>)>> {
         let mut out = Vec::new();
-        for top in ["mods/stream", "mods/textures", "addon", "scripts", "presets"] {
+        for top in [
+            "mods/stream",
+            "mods/textures",
+            "mods/modshop",
+            "stream",
+            "textures",
+            "modshop",
+            "labels",
+            "overrides",
+            "patches",
+            "ranges",
+            "tables",
+            "entries",
+            "addon",
+            "scripts",
+            "presets",
+        ] {
             let base = self.resolve_rel(top)?;
             if base.is_dir() {
                 collect_files(&self.root, &base, &mut out)?;
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.dedup_by(|a, b| a.0 == b.0);
         Ok(out)
     }
 }
