@@ -353,17 +353,95 @@ th button {
   padding: 0 16px 10px;
   min-height: 0;
 }
+#console.is-expanded {
+  flex: 0 0 380px;
+  height: 380px !important;
+}
 .console-head {
   display: flex;
-  justify-content: space-between;
+  justify-content: flex-start;
   align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
   font: 11px var(--font-display);
-  letter-spacing: 0.1em;
-  height: 31px;
+  letter-spacing: 0.08em;
+  min-height: 31px;
+  padding: 3px 0;
   color: var(--fg-3);
+}
+.console-head #bridge-reload {
+  margin-left: auto;
 }
 .console-head button {
   font: 11px var(--font-sans);
+  min-height: 24px;
+  padding: 2px 8px;
+}
+.viselog-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 0 6px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 6px;
+}
+.viselog-bar[hidden],
+.viselog-list[hidden],
+.diag-panel[hidden] {
+  display: none;
+}
+.viselog-bar select,
+.viselog-bar input[type="text"],
+.viselog-bar input:not([type="checkbox"]) {
+  height: 25px;
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.viselog-bar input:not([type="checkbox"]) {
+  flex: 1 1 160px;
+  max-width: 260px;
+}
+.viselog-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--fg-2);
+}
+.viselog-tail input {
+  height: auto;
+  padding: 0;
+}
+.viselog-list {
+  font: 11px/1.6 var(--font-mono);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.log-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--fg-2);
+}
+.log-sub {
+  color: var(--info);
+  font-weight: 600;
+}
+.diag-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0;
+}
+.diag-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.diag-head strong {
+  margin-right: auto;
 }
 #console-log {
   font: 11px/1.8 var(--font-mono);

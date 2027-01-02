@@ -9,6 +9,7 @@ mod v5_anim;
 mod v5_workbench;
 mod v6_addons;
 mod v7_authoring;
+mod v7_diagnostics;
 
 pub use commands::run_self_test;
 pub use state::{APP_NAME, APP_VERSION, GAME_BUILD};
@@ -112,6 +113,9 @@ pub fn run() {
             v7_authoring::studio_stage_vfs_override,
             v7_authoring::studio_validate_staged_package,
             v7_authoring::studio_validate_package_dir,
+            v7_diagnostics::studio_read_vise_log,
+            v7_diagnostics::studio_runner_diagnostics,
+            v7_diagnostics::studio_devbridge_hot_reload,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VISE Studio");
@@ -134,7 +138,7 @@ mod tests {
 
     #[test]
     fn version_string() {
-        assert_eq!(APP_VERSION, "0.5.0");
+        assert_eq!(APP_VERSION, "1.4.0");
         assert_eq!(GAME_BUILD, "1.0.2.1");
         assert_eq!(APP_NAME, "VISE Studio");
     }

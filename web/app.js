@@ -260,6 +260,9 @@ const commands = [
   ["Open Local Model", pickModel],
   ["Select Game Folder", pickFolder],
   ["Select Runner Folder", () => selectRunner(null)],
+  ["Open vise.log Viewer", () => openPanel("viselog")],
+  ["Run Pre-Launch Diagnostics", () => openPanel("diagnostics")],
+  ["Hot-Reload Scripts & VFS", hotReloadAndRescan],
   ["Reload DevBridge", reloadScripts],
   ["Toggle Theme", () => $("#theme").click()],
   ["Toggle Console", toggleConsole],
@@ -401,10 +404,112 @@ $("#runner").onchange = () => {
 };
 $("#runner-mods").onclick = () => show("staged", { installed: true });
 
-let panel = "studio", request = 0;
+let panel = "studio", request = 0, viseLogTimer = 0, lastLogPath = null;
+function stopViseLogTail() {
+  clearInterval(viseLogTimer);
+  viseLogTimer = 0;
+}
 function toggleConsole() {
   $("#console").hidden = !$("#console").hidden;
   if (!$("#console").hidden) openPanel(panel);
+  else stopViseLogTail();
+}
+async function loadViseLog(silent = false) {
+  const id = ++request;
+  const list = $("#viselog-list");
+  const stats = $("#viselog-stats");
+  if (!silent) stats.textContent = "Reading vise.log...";
+  try {
+    const res = await invoke("studio_read_vise_log", {
+      runnerRoot: runner()?.path || null,
+      level: $("#viselog-level").value,
+      subsystem: $("#viselog-sub").value,
+      query: $("#viselog-query").value || null,
+      limit: 300,
+    });
+    if (id !== request || panel !== "viselog") return;
+    lastLogPath = res.path || null;
+    $("#viselog-open").disabled = !lastLogPath;
+    const subSelect = $("#viselog-sub");
+    const prevSub = subSelect.value;
+    const known = new Set(["all", ...(res.subsystems || [])]);
+    if (subSelect.options.length !== known.size) {
+      subSelect.replaceChildren(new Option("All subsystems", "all"));
+      for (const s of res.subsystems || []) subSelect.append(new Option(s, s));
+      if (known.has(prevSub)) subSelect.value = prevSub;
+    }
+    if (!res.found) {
+      stats.textContent = "No vise.log found";
+      list.replaceChildren(
+        el("div", "muted", "No vise.log found in the active runner folder yet. Launch the game once to generate it."),
+      );
+      return;
+    }
+    stats.textContent = `${res.matchedLines}/${res.totalLines} lines · ${res.errorCount} err · ${res.warnCount} warn${res.truncated ? " (tail)" : ""}`;
+    const frag = document.createDocumentFragment();
+    if (!res.entries?.length) {
+      frag.append(el("div", "muted", "No log lines match the current filters."));
+    } else {
+      for (const entry of res.entries) {
+        const row = el(
+          "div",
+          "log-line" +
+            (entry.level === "error" ? " is-error" : entry.level === "warn" ? " is-warn" : ""),
+        );
+        row.append(
+          el("span", "log-sub", `[${entry.subsystem}]`),
+          el("span", "", " " + entry.message),
+        );
+        frag.append(row);
+      }
+    }
+    list.replaceChildren(frag);
+    list.scrollTop = list.scrollHeight;
+  } catch (error) {
+    if (id === request) {
+      stats.textContent = "Unavailable";
+      list.replaceChildren(el("div", "log-line is-error", String(error.message || error)));
+    }
+  }
+}
+async function loadDiagnostics() {
+  const id = ++request;
+  const host = $("#diag-panel");
+  host.replaceChildren(el("div", "muted", "Running VISE 1.4 pre-launch diagnostics..."));
+  try {
+    const res = await invoke("studio_runner_diagnostics", {
+      runnerRoot: runner()?.path || null,
+    });
+    if (id !== request || panel !== "diagnostics") return;
+    host.replaceChildren();
+    const head = el("div", "diag-head");
+    head.append(
+      el("strong", res.ok ? "is-ok" : "is-error", res.summary),
+      button("Re-run Checks", () => loadDiagnostics()),
+      button("Hot-Reload & Rescan", () => hotReloadAndRescan()),
+    );
+    host.append(head);
+    for (const c of res.checks || []) {
+      const cls =
+        c.severity === "error"
+          ? "is-error"
+          : c.severity === "warn"
+            ? "is-warn"
+            : c.severity === "ok"
+              ? "is-ok"
+              : "is-info";
+      const row = el("div", "finding " + cls);
+      row.append(
+        el("strong", "", `[${c.category}] ${c.title}`),
+        el("span", "muted", c.detail ? " — " + c.detail : ""),
+      );
+      host.append(row);
+    }
+  } catch (error) {
+    if (id === request) {
+      host.replaceChildren(el("div", "finding is-error", String(error.message || error)));
+    }
+  }
 }
 async function bridgeAction(command, args = {}) {
   const id = ++request;
@@ -426,13 +531,29 @@ async function bridgeAction(command, args = {}) {
 function openPanel(name) {
   panel = name;
   ++request;
+  stopViseLogTail();
   $("#console").hidden = false;
   $("#console-log").hidden = name !== "studio";
+  $("#viselog-bar").hidden = name !== "viselog";
+  $("#viselog-list").hidden = name !== "viselog";
+  $("#diag-panel").hidden = name !== "diagnostics";
   $("#repl").hidden = name !== "eval";
-  $("#bridge-output").hidden = name === "studio";
+  $("#bridge-output").hidden =
+    name === "studio" || name === "viselog" || name === "diagnostics";
   $("#bridge-output").textContent = "";
   for (const tab of document.querySelectorAll("[data-panel]"))
     tab.setAttribute("aria-pressed", String(tab.dataset.panel === name));
+  if (name === "viselog") {
+    loadViseLog();
+    if ($("#viselog-tail").checked) {
+      viseLogTimer = setInterval(() => {
+        if (!$("#console").hidden && panel === "viselog" && $("#viselog-tail").checked) {
+          loadViseLog(true);
+        }
+      }, 1500);
+    }
+  }
+  if (name === "diagnostics") loadDiagnostics();
   if (name === "logs") bridgeAction("studio_devbridge_logs", { limit: 200 });
   if (name === "perf") bridgeAction("studio_devbridge_perf");
   if (name === "eval") $("#repl-code").focus();
@@ -441,8 +562,45 @@ function reloadScripts() {
   openPanel("reload");
   return bridgeAction("devbridge_reload");
 }
+async function hotReloadAndRescan() {
+  openPanel("reload");
+  const id = ++request;
+  const output = $("#bridge-output");
+  output.textContent = "Reloading scripts & triggering VFS rescan...";
+  try {
+    const res = await invoke("studio_devbridge_hot_reload", {
+      runnerRoot: runner()?.path || null,
+      rescanVfs: true,
+    });
+    if (id !== request) return;
+    output.textContent = `${res.ok ? "OK" : "FAILED"} (${res.endpoint}): ${res.detail}`;
+    toast(res.ok ? "Hot-reload complete" : res.detail);
+  } catch (error) {
+    if (id === request) output.textContent = String(error.message || error);
+  } finally {
+    if (id === request) ping();
+  }
+}
 for (const tab of document.querySelectorAll("[data-panel]"))
   tab.onclick = () => openPanel(tab.dataset.panel);
+$("#viselog-level").onchange = () => loadViseLog();
+$("#viselog-sub").onchange = () => loadViseLog();
+$("#viselog-query").oninput = () => loadViseLog();
+$("#viselog-refresh").onclick = () => loadViseLog();
+$("#viselog-open").onclick = () => {
+  if (lastLogPath) run(() => invoke("reveal_in_explorer", { path: lastLogPath }));
+};
+$("#viselog-tail").onchange = () => {
+  stopViseLogTail();
+  if ($("#viselog-tail").checked && panel === "viselog" && !$("#console").hidden) {
+    viseLogTimer = setInterval(() => loadViseLog(true), 1500);
+  }
+};
+$("#console-expand").onclick = () => {
+  const expanded = $("#console").classList.toggle("is-expanded");
+  $("#console-expand").textContent = expanded ? "Compact" : "Expand";
+  $("#console-expand").setAttribute("aria-pressed", String(expanded));
+};
 $("#repl").onsubmit = (event) => {
   event.preventDefault();
   const code = $("#repl-code").value;

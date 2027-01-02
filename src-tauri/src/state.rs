@@ -12,7 +12,7 @@ use vise_project::StudioProject;
 use vise_studio_api::{SceneNodeDto, StudioProjectDto};
 
 pub const APP_NAME: &str = "VISE Studio";
-pub const APP_VERSION: &str = "0.5.0";
+pub const APP_VERSION: &str = "1.4.0";
 pub const GAME_BUILD: &str = "1.0.2.1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

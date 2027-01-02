@@ -394,14 +394,17 @@ function labelsTab(form, { life, ctx, update }) {
   ]);
   const customLang = input(header, "Custom language stem", "american");
   customLang.required = false;
-  langSelect.onchange = () => {
+  const syncCustomLang = () => {
     const isCustom = langSelect.value === "custom";
     customLang.parentElement.hidden = !isCustom;
     customLang.disabled = !isCustom;
     customLang.required = isCustom;
+  };
+  langSelect.onchange = () => {
+    syncCustomLang();
     update();
   };
-  langSelect.onchange();
+  syncCustomLang();
 
   const list = el("div", "field-group");
   const rows = new Map();

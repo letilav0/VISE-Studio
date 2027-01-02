@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
-    <title>VISE Studio 0.5.0</title>
+    <title>VISE Studio 1.4.0</title>
     <link rel="stylesheet" href="styles.css" />
     <style>
       [data-theme="light"] {
@@ -44,7 +44,7 @@
             <button id="runner-mods">View Runner Mods</button
             ><button id="commands">Search commands <kbd>Ctrl K</kbd></button>
             <p>
-              GTA VI MOD STUDIO &middot; 0.5.0<br /><span
+              GTA VI MOD STUDIO &middot; 1.4.0<br /><span
                 >Read. Create. Make it yours.</span
               >
             </p>
@@ -71,13 +71,34 @@
         <section id="console-drawer" aria-label="DevBridge Companion">
           <div class="console-head">
             <button data-panel="studio">Studio Log</button>
+            <button data-panel="viselog">vise.log</button>
+            <button data-panel="diagnostics">Diagnostics</button>
             <button data-panel="logs">Game Logs</button>
             <button data-panel="perf">Perf</button>
             <button data-panel="eval">Luau REPL</button>
             <button id="bridge-reload">Reload Scripts</button>
+            <button id="console-expand" aria-pressed="false" title="Toggle console height">Expand</button>
             <button id="console-close" aria-label="Close console">Close</button>
           </div>
           <pre id="console-log"></pre>
+          <div id="viselog-bar" class="viselog-bar" hidden>
+            <select id="viselog-level" aria-label="Log level filter">
+              <option value="all">All levels</option>
+              <option value="error">Errors</option>
+              <option value="warn">Warnings</option>
+              <option value="info">Info</option>
+            </select>
+            <select id="viselog-sub" aria-label="Log subsystem filter">
+              <option value="all">All subsystems</option>
+            </select>
+            <input id="viselog-query" aria-label="Filter vise.log" placeholder="Filter vise.log..." />
+            <label class="viselog-tail"><input id="viselog-tail" type="checkbox" checked /> Live tail</label>
+            <button id="viselog-refresh" type="button">Refresh</button>
+            <button id="viselog-open" type="button">Open file</button>
+            <span id="viselog-stats" class="mono muted"></span>
+          </div>
+          <div id="viselog-list" class="viselog-list" hidden></div>
+          <div id="diag-panel" class="diag-panel" hidden></div>
           <form id="repl" hidden>
             <textarea id="repl-code" rows="2" aria-label="Luau code" placeholder="return 1 + 1"></textarea>
             <button class="accent">Run</button>

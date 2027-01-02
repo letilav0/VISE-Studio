@@ -327,7 +327,7 @@ models.push(
 );
 function bootstrap() {
   return {
-    version: "0.5.0",
+    version: "1.4.0",
     build: "1.0.2.1",
     gameDir: enabled ? root : null,
     exeFound: enabled,
@@ -847,6 +847,57 @@ export async function demoInvoke(command, args = {}) {
         manifestJson: manifest,
       };
     }
+    case "studio_read_vise_log": {
+      const sample = [
+        { lineNo: 1, level: "info", subsystem: "core", message: "[INFO] [core] VISE 1.4.0 initialized (GTA VI 1.0.2.1)", raw: "[INFO] [core] VISE 1.4.0 initialized (GTA VI 1.0.2.1)" },
+        { lineNo: 2, level: "info", subsystem: "vise-vfs", message: "[INFO] [vise-vfs] package labels synced: 12 labels (american)", raw: "[INFO] [vise-vfs] package labels synced: 12 labels (american)" },
+        { lineNo: 3, level: "warn", subsystem: "vise-vfs", message: "[WARN] [vise-vfs] byte ranges: overlap on x64/levels/levels.rpf", raw: "[WARN] [vise-vfs] byte ranges: overlap on x64/levels/levels.rpf" },
+        { lineNo: 4, level: "error", subsystem: "vise-textures", message: "[ERROR] [vise-textures] sample texture mismatch in preview", raw: "[ERROR] [vise-textures] sample texture mismatch in preview" },
+      ];
+      const q = String(args.query || "").trim().toLowerCase();
+      const filtered = sample.filter(
+        (e) =>
+          (!args.level || args.level === "all" || e.level === args.level) &&
+          (!args.subsystem || args.subsystem === "all" || e.subsystem === args.subsystem) &&
+          (!q || e.message.toLowerCase().includes(q)),
+      );
+      return {
+        found: true,
+        path: (args.runnerRoot || runners[0].path) + "/vise.log",
+        fileSize: 4096,
+        truncated: false,
+        totalLines: sample.length,
+        matchedLines: filtered.length,
+        errorCount: 1,
+        warnCount: 1,
+        subsystems: ["core", "vise-textures", "vise-vfs"],
+        entries: filtered,
+      };
+    }
+    case "studio_runner_diagnostics":
+      return {
+        ok: true,
+        runnerPath: args.runnerRoot || runners[0].path,
+        summary: "All checks passed (1 package(s), 2/512 scripts)",
+        packagesChecked: 1,
+        totalScripts: 2,
+        scriptLimit: 512,
+        logErrors: 0,
+        logWarnings: 1,
+        checks: [
+          { severity: "ok", category: "devbridge", title: "DevBridge configured", detail: "vise.ini (127.0.0.1:19660)" },
+          { severity: "ok", category: "plugins", title: "vise-vfs.asi present", detail: "VFS overrides, streaming assets, and labels/ enabled." },
+          { severity: "ok", category: "scripts", title: "2 / 512 Luau scripts across runner", detail: "Checked 1 installed package(s)." },
+        ],
+      };
+    case "studio_devbridge_hot_reload":
+      return {
+        ok: true,
+        endpoint: "127.0.0.1:19660",
+        reloaded: true,
+        vfsRescanned: true,
+        detail: "Browser preview: reload & VFS rescan simulated.",
+      };
     default:
       throw Error(command + " requires the desktop backend.");
   }

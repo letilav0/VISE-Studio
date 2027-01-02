@@ -1,6 +1,6 @@
 # VISE Studio
 
-VISE Studio **0.5.0** is a Tauri v2 desktop workbench for GTA VI build **1.0.2.1**. Select the game folder to index RPF9 archives and texture pools. Use the Runner selector in the top bar to choose the VISE installation that receives staged packages and DevBridge commands.
+VISE Studio **1.4.0** is a Tauri v2 desktop workbench for GTA VI build **1.0.2.1**. Select the game folder to index RPF9 archives and texture pools. Use the Runner selector in the top bar to choose the VISE installation that receives staged packages, diagnostics, `vise.log` streaming, and DevBridge commands.
 
 ## Workspaces
 
@@ -11,21 +11,26 @@ VISE Studio **0.5.0** is a Tauri v2 desktop workbench for GTA VI build **1.0.2.1
 | Vehicles | Find vehicles by name and class, preview attached parts and bone sockets, edit linked configs, and fit a replacement mesh against its donor with Ghost-Fit. Open this workbench from Home, Models, or the command palette. |
 | Animations | Explore MoVE v19 state machines and ZCD clips, simulate transitions, and author keyframed poses in the 3D FK Pose Studio. Export Luau or stage non-replacing `.mrf` and `.zcd` add-ons. |
 | Textures | Browse `.ttpf` pools by key or DXGI format, inspect mip levels and channels, export PNGs, and stage DGTEX replacements. |
-| Archives | Drill into nested RPF9 archives, open texture dictionaries, edit supported game configs in Visual Editor or XML / Meta, inspect files in Hex, or view spatial placements on a map. |
-| Add-ons | Open the Add-on Wizards when the build includes the Add-ons workspace module. Builds without the module show an availability notice. |
-| Staged Mod | Review or remove staged edits, install to the selected Runner, export a mod ZIP, or inspect installed Runner mods. |
+| Archives | Drill into nested RPF9 archives with cached indexed search (multi-token & 64-bit hash queries), live category counts, column sorting, keyboard navigation (`/` search, arrows, `Enter`, `Backspace`), quick VFS path copy, texture dictionary viewer, Visual/XML config editor, Hex viewer, and interactive `.zmap` placement map. |
+| Add-ons | Author custom weapons, body props (`.like`/`.needs`), TimeCycle presets, **VISE 1.4 `.modshop.json` kits & `items[]` catalogue clones** with raw JSON validator, **per-language `labels/<language>.json` text labels** (all 13 GTA VI languages, live JOAAT32 & byte-cap checks), and **VFS Override Path Helper** (stream, `.dgtex`, audio `.awc`/`.rel`, virtual mounts, byte ranges). |
+| Staged Mod | Edit package metadata (`name`, `version`, `author`, `load_order`), inspect the live **VISE 1.4 Pre-Flight Validator** (512 MiB core / 2 GiB asset tier / 512 scripts / 64 KiB manifest / 64 modshop caps + sidecar & label cross-checks), preview `vise.mod.json`, install to the selected Runner, export a validated mod ZIP, or validate installed Runner packages. |
 
-## Packaging and DevBridge
+## Packaging, Diagnostics, and DevBridge
 
-**Install & Push Live** writes a VISE package to `<runner>/packages/<id>/` with its generated `vise.mod.json` manifest and staged assets or scripts. When DevBridge is live, Studio also requests a script reload. **Export Mod ZIP** writes the same package layout under `<id>/` in a ZIP. Use **View Runner Mods** to inspect the selected installation's packages and loose mod folders.
+**Install & Push Live** validates and writes a VISE package to `<runner>/packages/<id>/` with its generated `vise.mod.json` manifest (including explicit `modshop` entries and `load_order`) and staged assets, labels, or scripts. When DevBridge is live, Studio also requests a script reload. **Export Mod ZIP** writes the same validated package layout under `<id>/` in a ZIP.
 
-The top-bar **DevBridge** button checks the selected Runner's connection. The default endpoint is `127.0.0.1:19660`. Open **Console** for Studio Log, Game Logs, performance metrics, the Luau REPL, and Reload Scripts.
+The top-bar **DevBridge** button checks the selected Runner's connection (`127.0.0.1:19660` default). Open **Console** for:
+- **Studio Log** — desktop workbench activity log.
+- **`vise.log`** — real-time on-disk log viewer with level/subsystem/text filtering, error & warning counters, live auto-tail, and one-click file reveal.
+- **Diagnostics** — pre-launch runner checks (`vise.ini` DevBridge config, `vise-vfs.asi` / `vise-textures.asi` / `texswap.asi` conflict detection, installed package validation, total scripts vs 512 cap, and recent `vise.log` health).
+- **Game Logs, Perf, Luau REPL, and Hot-Reload & VFS Rescan** — live DevBridge companion tools.
 
 ## Shortcuts and viewport controls
 
 | Input | Action |
 | --- | --- |
-| Ctrl+K | Open or close the command palette. Use the arrow keys to select a result, Enter to run it, or Esc to dismiss. |
+| Ctrl+K | Open or close the command palette. Use arrow keys to select a result, Enter to run it, or Esc to dismiss. |
+| `/` or `Ctrl+F` in Archives | Focus archive search (supports multi-token and `0x` 64-bit hash queries). `ArrowUp`/`ArrowDown` move rows, `Enter` opens, `Backspace` goes to parent archive. |
 | F in the focused model viewport | Frame the model or isolated part. |
 | Left drag, right drag or Shift+drag, wheel | Orbit, pan, and zoom in the model viewport. |
 | Delete or Backspace in the MoVE graph | Delete the current graph selection. |

@@ -1171,6 +1171,32 @@ try {
     `document.querySelector('.addons-view, [data-view="addons"]')?.textContent.includes('Custom Weapon')`,
   );
   await screenshot("addons-wizards");
+  await click("Text Labels (labels/)");
+  check(
+    await evaluate(
+      `document.querySelector('[data-view="addons"]').textContent.includes('JOAAT32') && document.querySelector('[data-view="addons"]').textContent.includes('american')`,
+    ),
+    "VISE 1.4 Text Labels tab renders live JOAAT32 hash and language selector",
+  );
+  await click("Stage Text Labels");
+  await until(
+    `document.querySelector('[data-view="addons"]').textContent.includes('american.json staged')`,
+  );
+  await click("Override Path Helper");
+  check(
+    await evaluate(
+      `document.querySelector('.override-result code')?.textContent.includes('stream/comet.zft')`,
+    ),
+    "VISE 1.4 Override Path Helper resolves stock stream path",
+  );
+  await show("staged");
+  await until(`document.querySelector('.preflight-card')?.textContent.includes('512 MiB')`);
+  check(
+    await evaluate(
+      `document.querySelector('.preflight-card').textContent.includes('512 MiB') && document.querySelector('.preflight-card').textContent.includes('Luau Scripts')`,
+    ),
+    "Staged Mod renders VISE 1.4 Pre-Flight budget meters",
+  );
   await evaluate('document.querySelector("#commands").click()');
   check(
     await evaluate(
@@ -1186,6 +1212,22 @@ try {
       '!document.querySelector("#console").hidden && document.querySelector("#console").getBoundingClientRect().height===180',
     ),
     "Console overlays workspace at 180px",
+  );
+  await evaluate('document.querySelector(\'[data-panel="viselog"]\').click()');
+  await until(`document.querySelector('#viselog-list').textContent.includes('VISE 1.4.0')`);
+  check(
+    await evaluate(
+      `!document.querySelector('#viselog-bar').hidden && document.querySelectorAll('#viselog-list .log-line').length===4`,
+    ),
+    "vise.log viewer parses and renders structured entries",
+  );
+  await evaluate('document.querySelector(\'[data-panel="diagnostics"]\').click()');
+  await until(`document.querySelector('#diag-panel').textContent.includes('512 Luau scripts')`);
+  check(
+    await evaluate(
+      `!document.querySelector('#diag-panel').hidden && document.querySelector('#diag-panel').textContent.includes('All checks passed')`,
+    ),
+    "Pre-launch Diagnostics panel displays runner checks",
   );
   await evaluate('document.querySelector("#console-toggle").click()');
   check(
